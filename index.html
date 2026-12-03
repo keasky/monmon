@@ -53,6 +53,23 @@
       </details>
 
       <!-- ----------------------------------------------------------
+           ①-b 長文読解モードの依頼文
+           大門（長文＋4択のセット）形式のプロンプト。
+           ボタンを押すとピッカーで条件を選んでからコピーできる。
+      ----------------------------------------------------------- -->
+      <details class="prompt-box">
+        <summary class="prompt-box__summary">①-b 長文読解モードの依頼文をコピーする</summary>
+        <p class="prompt-box__hint">
+          長文（大門）を読んで、続く4択の設問に答える形式で出題します。
+          ボタンを押すと「大門の数・長文の長さ・設問数」を選ぶ画面が開き、その条件で依頼文をコピーできます。
+        </p>
+        <textarea id="prompt-template-reading" class="prompt-textarea" readonly></textarea>
+        <button id="btn-open-reading-picker" class="btn btn--ghost btn--block" type="button">
+          条件を選んで依頼文をコピーする
+        </button>
+      </details>
+
+      <!-- ----------------------------------------------------------
            ② 問題データの貼り付け
       ----------------------------------------------------------- -->
       <div class="section-label">② 問題データを貼り付ける</div>
@@ -165,6 +182,60 @@
     </section>
 
   </main>
+
+  <!-- ==========================================================
+       長文読解プロンプト用ピッカー（モーダル）
+       コピー前に大門の数・長文の長さ・設問数を選べる
+  =========================================================== -->
+  <div id="reading-picker-modal" class="modal-overlay is-hidden" role="dialog" aria-modal="true" aria-labelledby="reading-picker-title">
+    <div class="modal-card">
+      <h2 id="reading-picker-title" class="card__title card__title--small">長文読解の条件を選ぶ</h2>
+      <p class="card__lead">
+        コピーする依頼文の条件を選んでください。下のプレビューが自動で更新されます。
+      </p>
+
+      <div class="picker-row">
+        <label class="field-label" for="picker-sections">大門の数</label>
+        <select id="picker-sections" class="select-order">
+          <option value="1">1大門</option>
+          <option value="2">2大門</option>
+          <option value="3" selected>3大門</option>
+          <option value="4">4大門</option>
+          <option value="5">5大門</option>
+        </select>
+      </div>
+
+      <div class="picker-row">
+        <label class="field-label" for="picker-length">長文の長さ</label>
+        <select id="picker-length" class="select-order">
+          <option value="short">短文（100〜150語）</option>
+          <option value="medium" selected>標準（200〜300語）</option>
+          <option value="long">長文（400〜500語）</option>
+        </select>
+      </div>
+
+      <div class="picker-row">
+        <label class="field-label" for="picker-questions">1大門あたりの4択問題数</label>
+        <select id="picker-questions" class="select-order">
+          <option value="1">1問</option>
+          <option value="2" selected>2問</option>
+          <option value="3">3問</option>
+          <option value="4">4問</option>
+          <option value="5">5問</option>
+          <option value="6">6問</option>
+        </select>
+      </div>
+
+      <textarea id="picker-preview" class="prompt-textarea" readonly aria-label="依頼文プレビュー"></textarea>
+
+      <div class="modal-actions">
+        <button id="btn-cancel-reading-picker" class="btn btn--ghost" type="button">キャンセル</button>
+        <button id="btn-copy-reading-prompt" class="btn btn--primary" type="button">
+          この条件でコピーする
+        </button>
+      </div>
+    </div>
+  </div>
 
   <script src="script.js"></script>
 </body>
