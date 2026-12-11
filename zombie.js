@@ -74,7 +74,7 @@ const ZombieGame = (function () {
 
   // ゾンビが出る間隔（フレーム）。時間がたつほど短くなる＝数が増える
   function spawnInterval(sec) {
-    return Math.max(24, 150 - sec * 1.15);
+    return Math.max(24, 200 - sec * 1.15);
   }
   // 1回に出る数。後半は一度に何体か出る
   function spawnCount(sec) {
@@ -84,7 +84,7 @@ const ZombieGame = (function () {
   // --- 道具 ---
   // baseFrames … ゲージがたまりきるまでのフレーム数（60 = 1秒）。小さいほど速い
   const TOOLS = {
-    fist: { baseFrames: 120, color: "#ff4d6d" }, // ふつう
+    fist: { baseFrames: 60, color: "#ff4d6d" }, // ふつう
     sword: { baseFrames: 120, color: "#9fc2ff" }, // ふつう
     bow: { baseFrames: 210, color: "#52c98f" },  // 遅い
     fire: { baseFrames: 70, color: "#ff9f1c" },  // 速い
@@ -95,7 +95,7 @@ const ZombieGame = (function () {
   const FIST_AREA_DAMAGE = 1;    // こぶし：パンチの範囲にいる全員
   const FIST_TARGET_DAMAGE = 5;  // こぶし：その中のいちばん近い1体だけ
   const FIST_REACH = 13;   // パンチの中心がプレイヤーからどれだけ前か
-  const FIST_RADIUS = 11;
+  const FIST_RADIUS = 22;
   const SWORD_DAMAGE = 3;
   const SWORD_RADIUS = 27;
   const ARROW_DAMAGE = 5;
