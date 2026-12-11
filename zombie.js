@@ -94,10 +94,10 @@ const ZombieGame = (function () {
   // 攻撃の強さ（ゾンビのHPは5。数字は画面には出さない）
   const FIST_AREA_DAMAGE = 1;    // こぶし：パンチの範囲にいる全員
   const FIST_TARGET_DAMAGE = 5;  // こぶし：その中のいちばん近い1体だけ
-  const FIST_REACH = 13;   // パンチの中心がプレイヤーからどれだけ前か
+  const FIST_REACH = 23;   // パンチの中心がプレイヤーからどれだけ前か
   const FIST_RADIUS = 22;
   const SWORD_DAMAGE = 3;
-  const SWORD_RADIUS = 27;
+  const SWORD_RADIUS = 41;
   const ARROW_DAMAGE = 5;
   const ARROW_SPEED = 4.6;
   const FIRE_DAMAGE = 2;
