@@ -67,8 +67,8 @@ const ZombieGame = (function () {
 
   // --- ゾンビ ---
   const ZOMBIE_HP = 5;
-  const ZOMBIE_SPEED_MIN = 0.32;
-  const ZOMBIE_SPEED_MAX = 0.5;
+  const ZOMBIE_SPEED_MIN = 0.22;
+  const ZOMBIE_SPEED_MAX = 0.32;
   const ZOMBIE_MAX = 70;           // 同時に出る最大数
   const CONTACT_RANGE = 8;         // 当たりの距離
 
