@@ -60,15 +60,15 @@ const ZombieGame = (function () {
   const H = 320;
 
   // --- プレイヤー ---
-  const PLAYER_SPEED = 1.05;       // 1フレームに進むドット数
+  const PLAYER_SPEED = 0.32;       // 1フレームに進むドット数
   const HEARTS_MAX = 3;
   const IFRAMES = 50;              // ダメージ後の無敵（約0.8秒）。同時に当たっても一気に全滅しないように
   const PICKUP_RANGE = 9;          // アイテムを拾える距離
 
   // --- ゾンビ ---
-  const ZOMBIE_HP = 5;
-  const ZOMBIE_SPEED_MIN = 0.22;
-  const ZOMBIE_SPEED_MAX = 0.32;
+  const ZOMBIE_HP = 10;
+  const ZOMBIE_SPEED_MIN = 0.11;
+  const ZOMBIE_SPEED_MAX = 0.16;
   const ZOMBIE_MAX = 70;           // 同時に出る最大数
   const CONTACT_RANGE = 8;         // 当たりの距離
 
