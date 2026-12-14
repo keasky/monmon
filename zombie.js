@@ -1,1353 +1,2087 @@
 "use strict";
 
 /* ================================================================
-   ミニゲーム「ZOMBIE RUSH」（ドット絵・サバイバル）
-
-   画面の端から襲ってくるゾンビから逃げながら、倒していくゲーム。
-   クイズ本体（script.js）とは独立していて、次のAPIだけを公開する。
-
-     ZombieGame.open(canvas, { onExit })  … ゲームを開く（開くとすぐ3秒カウントダウン）
-     ZombieGame.close()                   … イベントやループを片付ける
-     ZombieGame.zombieSprite(frame)       … ゾンビのドット絵（ホーム画面を歩くゾンビが使う）
-
-   【ルール】
-     ・ハートは3つ。ゾンビに当たると、そのゾンビとハートが1つ消える
-     ・ゾンビは時間とともに増える。プレイヤーは道具を取って強くなる
-     ・カメラは動かない。プレイヤーは画面の外には出られない
-     ・ハートが0になったらゲームオーバー（生き残った秒数が記録）
-   【操作】
-     パソコン … 矢印キー（WASDも可）で移動、スペースで攻撃
-     スマホ   … 左側のスティックで移動、右側のボタンで攻撃
-   【道具と攻撃】
-     ・道具ごとに「ゲージ」があり、時間でたまる。最初はこぶしだけ
-     ・攻撃ボタンを押すと、ゲージがたまっている道具が一斉に発動する（複数あれば同時）
-     ・こぶし  … 向いている方向へ短いパンチ。範囲内の全員に弱く当たり、いちばん近い1体にだけ高火力
-     ・刀      … 自分のまわりをぐるっと回し斬り（全体攻撃）
-     ・弓      … 向いている方向へ、貫通する矢を1本。ゲージがたまるのは遅い
-     ・ファイヤーボール … ランダムな敵1体へ飛んでいき、当たった所で小さく爆発。
-                          当たるまではダメージなし。ゲージがたまるのは速い
-   【道具おじさん】
-     ・ときどき魔法陣から現れ、まわりに一定時間ごとに道具を作ってくれる
-       （こぶし・刀・弓・ファイヤーの4人。それぞれ自分の道具だけ）
-     ・持っていない道具を取る → 新しいゲージが増える／持っている道具を取る → ためる速度が少し上がる
-     ・おじさんの頭の上のゲージは「次の道具ができるまで」。たまりきると道具が1つ作られる
-     ・おじさんもゾンビに襲われる。ゾンビは「いちばん近いプレイヤーかおじさん」へ向かう。
-       1回当たると、おじさんは消える（時間がたつと魔法陣でまた来る）。
-       4人は同時にいてもよい
-   【特別アイテム】
-     ・ときどき、ハートを全回復するアイテムが落ちている
-
-   絵・文字はすべて canvas に描くドット絵。共通部品は retro.js。
+   ドイツ語学習クイズアプリ
 
    構成:
-     1. 定数
-     2. ドット絵
-     3. 状態
-     4. 操作（キーボード・タッチ）
-     5. 更新（update）
-     6. 描画（draw）
-     7. 開く・閉じる・公開API
+     1. DOM参照 / 画面切り替え
+     2. サンプルデータ
+     3. 問題データのパース処理
+     4. 問題形式ごとの描画関数（拡張ポイント）
+     5. クイズの進行管理（状態・採点・画面遷移）
+     6. イベント登録
 ================================================================ */
 
-const ZombieGame = (function () {
-  const { lerp, clamp, rand, makeSprite } = RetroKit;
 
-  /* ==============================================================
-     1. 定数（遊びやすさを変えたいときは、ここの数字を調整する）
-     ※ 長さの単位は「ゲーム内ドット」。画面は 210 x 320 ドット。
-  ============================================================== */
-  const W = 210;
-  const H = 320;
+/* ================================================================
+   1. DOM参照 / 画面切り替え
+================================================================ */
 
-  // --- プレイヤー ---
-  const PLAYER_SPEED = 1.05;       // 1フレームに進むドット数
-  const HEARTS_MAX = 3;
-  const IFRAMES = 50;              // ダメージ後の無敵（約0.8秒）。同時に当たっても一気に全滅しないように
-  const PICKUP_RANGE = 9;          // アイテムを拾える距離
+// 画面（screen）の要素をまとめておく。新しい画面を増やす場合はここに追加する。
+const screens = {
+  input: document.getElementById("screen-input"),
+  quiz: document.getElementById("screen-quiz"),
+  game: document.getElementById("screen-game"),
+  list: document.getElementById("screen-list"),
+  result: document.getElementById("screen-result"),
+};
 
-  // --- ゾンビ ---
-  const ZOMBIE_HP = 5;
-  const ZOMBIE_SPEED_MIN = 0.32;
-  const ZOMBIE_SPEED_MAX = 0.5;
-  const ZOMBIE_MAX = 70;           // 同時に出る最大数
-  const CONTACT_RANGE = 8;         // 当たりの距離
+const el = {
+  // 入力画面
+  inputData: document.getElementById("input-data"),
+  inputError: document.getElementById("input-error"),
+  selectOrder: document.getElementById("select-order"),
+  btnLoad: document.getElementById("btn-load"),
+  btnLoadSample: document.getElementById("btn-load-sample"),
 
-  // ゾンビが出る間隔（フレーム）。時間がたつほど短くなる＝数が増える
-  function spawnInterval(sec) {
-    return Math.max(24, 150 - sec * 1.15);
-  }
-  // 1回に出る数。後半は一度に何体か出る
-  function spawnCount(sec) {
-    return sec < 80 ? 1 : sec < 140 ? 2 : 3;
-  }
+  // ミニゲーム
+  homeSquid: document.getElementById("home-squid"),
+  homeZombie: document.getElementById("home-zombie"),
+  btnCloseGame: document.getElementById("btn-close-game"),
+  btnFullscreen: document.getElementById("btn-fullscreen"),
+  gameCanvas: document.getElementById("game-canvas"),
 
-  // --- 道具 ---
-  // baseFrames … ゲージがたまりきるまでのフレーム数（60 = 1秒）。小さいほど速い
-  const TOOLS = {
-    fist: { baseFrames: 120, color: "#ff4d6d" }, // ふつう
-    sword: { baseFrames: 120, color: "#9fc2ff" }, // ふつう
-    bow: { baseFrames: 210, color: "#52c98f" },  // 遅い
-    fire: { baseFrames: 70, color: "#ff9f1c" },  // 速い
-  };
-  const UPGRADE_RATE = 1.15; // 同じ道具をもう一度取るたびに、ためる速さが1.15倍
+  // テーマ（ダークモード）
+  btnToggleTheme: document.getElementById("btn-toggle-theme"),
 
-  // 攻撃の強さ（ゾンビのHPは5。数字は画面には出さない）
-  const FIST_AREA_DAMAGE = 1;    // こぶし：パンチの範囲にいる全員
-  const FIST_TARGET_DAMAGE = 5;  // こぶし：その中のいちばん近い1体だけ
-  const FIST_REACH = 13;   // パンチの中心がプレイヤーからどれだけ前か
-  const FIST_RADIUS = 11;
-  const SWORD_DAMAGE = 3;
-  const SWORD_RADIUS = 27;
-  const ARROW_DAMAGE = 5;
-  const ARROW_SPEED = 4.6;
-  const FIRE_DAMAGE = 2;
-  const FIRE_SPEED = 2.4;
-  const FIRE_BLAST_RADIUS = 20;
+  // ① AIへの依頼文コピー
+  promptTemplate: document.getElementById("prompt-template"),
+  btnCopyPrompt: document.getElementById("btn-copy-prompt"),
 
-  // --- 道具おじさん ---
-  const UNCLE_TYPES = ["fist", "sword", "bow", "fire"];
-  const UNCLE_ROBES = {
-    fist: ["#ff4d6d", "#b02a45"],
-    sword: ["#5d8bff", "#2f4fb0"],
-    bow: ["#52c98f", "#2a7a54"],
-    fire: ["#ff9f1c", "#b36200"],
-  };
-  const SUMMON_FRAMES = 75;          // 魔法陣が出てからおじさんが現れるまで
-  const ITEM_INTERVAL = 300;         // おじさんが道具を作る間隔（約5秒）
-  const ITEMS_PER_UNCLE_MAX = 3;     // 1人のおじさんの道具が同時に落ちている最大数
-  const UNCLE_RESPAWN_MIN = 900;     // やられたあと、また来るまで（15〜25秒）
-  const UNCLE_RESPAWN_MAX = 1500;
+  // ① 長文読解の依頼文（ピッカー付き）
+  pickLevel: document.getElementById("pick-level"),
+  pickLength: document.getElementById("pick-length"),
+  pickQuestions: document.getElementById("pick-questions"),
+  pickPassages: document.getElementById("pick-passages"),
+  pastThemes: document.getElementById("past-themes"),
+  btnFillThemes: document.getElementById("btn-fill-themes"),
+  readingPromptTemplate: document.getElementById("reading-prompt-template"),
+  btnCopyReadingPrompt: document.getElementById("btn-copy-reading-prompt"),
 
-  // アイテムや魔法陣が出る範囲（下の操作ボタンに隠れないよう、下を少しあける）
-  const AREA = { x0: 18, x1: W - 18, y0: 40, y1: H - 70 };
+  // ② 貼り付け
+  btnPasteData: document.getElementById("btn-paste-data"),
 
-  const BEST_KEY = "deutschKarten.zombieBest";
+  // ③ 読み込み履歴
+  historyList: document.getElementById("history-list"),
+  historyEmpty: document.getElementById("history-empty"),
+  btnClearHistory: document.getElementById("btn-clear-history"),
 
-  /* ==============================================================
-     2. ドット絵
-     文字列の1文字が1ドット。"." は透明。
-  ============================================================== */
-  const PAL = {
-    // プレイヤー
-    B: "#6b3f1d", F: "#ffcf9f", K: "#10162b", T: "#3a9bff", L: "#2a2f55", S: "#10162b",
-    // ゾンビ
-    G: "#7bd35f", g: "#4a9a3a", E: "#ff4d6d", M: "#2a1020", P: "#8b5bd6", p: "#5b3a99",
-    // アイテム
-    R: "#ff4d6d", r: "#b02a45", h: "#ffb3c1", W: "#ffffff", Y: "#ffd93d", O: "#ff9f1c",
-    b: "#a0662f", e: "#2e3760", s: "#d8e2ff",
-  };
+  // ヘッダー（クイズ中のみ表示）
+  headerQuizControls: document.getElementById("header-quiz-controls"),
+  progressLabel: document.getElementById("progress-label"),
+  btnOpenList: document.getElementById("btn-open-list"),
+  btnFinishEarly: document.getElementById("btn-finish-early"),
 
-  const SPRITE_ROWS = {
-    heart: [
-      ".RRR.RRR.",
-      "RhRRRRRRR",
-      "RRRRRRRRR",
-      "RRRRRRRRR",
-      ".RRRRRRR.",
-      "..RRRRR..",
-      "...RRR...",
-      "....R....",
-    ],
-    // 道具のアイコン（9x9）
-    fist: [
-      ".RRRRRR..",
-      "RRRRRRRR.",
-      "RRrRrRrRR",
-      "RRRRRRRRR",
-      "RRRRRRRRR",
-      ".RRRRRRR.",
-      "..WWWWW..",
-      "..WWWWW..",
-      "..WWWWW..",
-    ],
-    sword: [
-      ".......ss",
-      "......sss",
-      ".....sss.",
-      "....sss..",
-      ".Y.sss...",
-      "..Yss....",
-      "..bY.....",
-      ".bb.Y....",
-      "bb.......",
-    ],
-    bow: [
-      "bb.......",
-      ".bb......",
-      "..bW.....",
-      "..bW.....",
-      "..bWsssss",
-      "..bW.....",
-      "..bW.....",
-      ".bb......",
-      "bb.......",
-    ],
-    fire: [
-      "....O....",
-      "...OO....",
-      "...OOO...",
-      "..OOYOO..",
-      ".OOOYYOO.",
-      ".OOYYYOO.",
-      ".OOYYYOO.",
-      "..OOYOO..",
-      "...OOO...",
-    ],
-    fireball: [
-      "..OOO..",
-      ".OOYOO.",
-      "OOYYYOO",
-      "OOYYYOO",
-      "OOYYYOO",
-      ".OOYOO.",
-      "..OOO..",
-    ],
-  };
+  // クイズ画面（長文読解の本文パネルを含む）
+  passagePanel: document.getElementById("passage-panel"),
+  passageTitle: document.getElementById("passage-title"),
+  passageBody: document.getElementById("passage-body"),
+  btnTogglePassage: document.getElementById("btn-toggle-passage"),
+  quizMain: document.getElementById("quiz-main"),
+  btnToggleQuestion: document.getElementById("btn-toggle-question"),
+  questionLevel: document.getElementById("question-level"),
+  questionType: document.getElementById("question-type"),
+  questionText: document.getElementById("question-text"),
+  answerArea: document.getElementById("answer-area"),
+  feedbackArea: document.getElementById("feedback-area"),
+  feedbackResult: document.getElementById("feedback-result"),
+  feedbackCorrectAnswer: document.getElementById("feedback-correct-answer"),
+  feedbackExplanation: document.getElementById("feedback-explanation"),
+  btnPrev: document.getElementById("btn-prev"),
+  btnNext: document.getElementById("btn-next"),
 
-  // プレイヤー（9x12）。向き(dir)と足の動き(frame)で見た目が変わる
-  function playerRows(dir, frame) {
-    let head;
-    if (dir === "up") head = ["..BBBBB..", ".BBBBBBB.", ".BBBBBBB.", ".BBBBBBB.", "..BBBBB.."];
-    else if (dir === "left") head = ["..BBBBB..", ".BBBBBBB.", ".BFFFFBB.", ".BKFFFBB.", "..FFFFB.."];
-    else if (dir === "right") head = ["..BBBBB..", ".BBBBBBB.", ".BBFFFFB.", ".BBFFFKB.", "..BFFFF.."];
-    else head = ["..BBBBB..", ".BBBBBBB.", ".BFFFFFB.", ".BFKFKFB.", "..FFFFF.."];
-    const body = [".TTTTTTT.", "FTTTTTTTF", "F.TTTTT.F", "..TTTTT.."];
-    const legs =
-      frame === 0
-        ? ["..LL.LL..", "..LL.LL..", "..SS.SS.."]
-        : [".LL...LL.", ".LL...LL.", ".SS...SS."];
-    return head.concat(body, legs);
-  }
+  // 一覧画面
+  btnCloseList: document.getElementById("btn-close-list"),
+  questionList: document.getElementById("question-list"),
 
-  // ゾンビ（9x12）。両腕を前に出して歩く
-  function zombieRows(frame) {
-    const top = [
-      "..GGGGG..",
-      ".GGGGGGG.",
-      ".GEGGGEG.",
-      ".GGGGGGG.",
-      "..GMMMG..",
-      "GGPPPPPGG",
-      "G.PPPPP.G",
-      "..PPPPP..",
-      "..pPPPp..",
-    ];
-    const legs =
-      frame === 0
-        ? ["..GG.GG..", "..GG.GG..", "..gg.gg.."]
-        : [".GG...GG.", ".GG...GG.", ".gg...gg."];
-    return top.concat(legs);
-  }
+  // 結果画面
+  resultCorrectCount: document.getElementById("result-correct-count"),
+  resultTotalCount: document.getElementById("result-total-count"),
+  resultRate: document.getElementById("result-rate"),
+  btnRetrySame: document.getElementById("btn-retry-same"),
+  btnBackToInput: document.getElementById("btn-back-to-input"),
+};
 
-  // 道具おじさん（10x13）。ローブの色が道具ごとに違う（R = ローブ、r = ローブの影）
-  const UNCLE_ROWS = [
-    "...RRRR...",
-    "..RRRRRR..",
-    "..FFFFFF..",
-    "..FKFFKF..",
-    ".WWWWWWWW.",
-    ".WWWWWWWW.",
-    "..WWWWWW..",
-    ".RRrWWrRR.",
-    "RRRrRRrRRR",
-    "RRRrRRrRRR",
-    "RRRrRRrRRR",
-    ".RRrRRrRR.",
-    "..KK..KK..",
-  ];
+// 指定した画面だけを表示し、他は隠す。
+/* ================================================================
+   ミニゲームの一覧
 
-  const sprites = {};
-  const spriteCache = {};
+   ホーム画面には、この中からランダムに選ばれた1匹だけが動き回る。
+   タップするとそのゲームが始まる。新しいミニゲームを足すときは、
+     1) ゲーム本体のファイルを作る（open / close を持つこと）
+     2) ホームを動き回る生き物を HomeRoamer.create() で作る
+     3) ここに1つ書き足す
+   の3つでよい。
+================================================================ */
+const MINI_GAMES = {
+  squid: {
+    module: typeof SquidJumpGame !== "undefined" ? SquidJumpGame : null,
+    // ホーム画面を泳ぐイカ
+    canvas: el.homeSquid,
+    roamer:
+      typeof HomeRoamer !== "undefined" && typeof SquidJumpGame !== "undefined"
+        ? HomeRoamer.create({ box: 80, scale: 5, style: "swim", getSprite: (frame) => SquidJumpGame.squidSprite(1, frame) })
+        : null,
+  },
+  zombie: {
+    module: typeof ZombieGame !== "undefined" ? ZombieGame : null,
+    // ホーム画面を歩くゾンビ
+    canvas: el.homeZombie,
+    roamer:
+      typeof HomeRoamer !== "undefined" && typeof ZombieGame !== "undefined"
+        ? HomeRoamer.create({ box: 72, scale: 5, style: "walk", getSprite: (frame) => ZombieGame.zombieSprite(frame) })
+        : null,
+  },
+};
 
-  function buildSprites() {
-    sprites.heart = makeSprite(SPRITE_ROWS.heart, PAL);
-    const emptyRows = SPRITE_ROWS.heart.map((r) => r.replace(/[Rh]/g, "e"));
-    sprites.heartEmpty = makeSprite(emptyRows, PAL);
-    UNCLE_TYPES.forEach((t) => {
-      sprites[t] = makeSprite(SPRITE_ROWS[t], PAL); // 道具アイコン
-    });
-    sprites.fireball = makeSprite(SPRITE_ROWS.fireball, PAL);
-  }
+let currentScreenName = "input"; // いま表示している画面（ホームの生き物の表示判定に使う）
+let homeCreatureKey = null;      // いまホーム画面に出ている生き物（"squid" か "zombie"）。ホームを離れるまで変えない
 
-  function getPlayerSprite(dir, frame) {
-    const key = `p_${dir}_${frame}`;
-    if (!spriteCache[key]) spriteCache[key] = makeSprite(playerRows(dir, frame), PAL);
-    return spriteCache[key];
-  }
+function showScreen(name) {
+  currentScreenName = name;
+  Object.keys(screens).forEach((key) => {
+    screens[key].classList.toggle("is-hidden", key !== name);
+  });
+  // クイズ中（quiz / list 画面）だけヘッダーの進捗・操作ボタンを出す
+  const isQuizMode = name === "quiz" || name === "list";
+  el.headerQuizControls.classList.toggle("is-hidden", !isQuizMode);
 
-  // ダメージを受けて光っているゾンビは、全身を白くする
-  function getZombieSprite(frame, flash) {
-    const key = `z_${frame}_${flash ? 1 : 0}`;
-    if (!spriteCache[key]) {
-      let palette = PAL;
-      if (flash) {
-        palette = {};
-        Object.keys(PAL).forEach((k) => (palette[k] = "#ffffff"));
-      }
-      spriteCache[key] = makeSprite(zombieRows(frame), palette);
-    }
-    return spriteCache[key];
-  }
+  // 画面ごとの横幅（CSS の body[data-layout]）を切り替える
+  if (name === "quiz") setLayout(getCurrentQuizLayout());
+  else if (name === "game") setLayout("game");
+  else setLayout("default");
 
-  function getUncleSprite(type) {
-    const key = `u_${type}`;
-    if (!spriteCache[key]) {
-      const palette = Object.assign({}, PAL, { R: UNCLE_ROBES[type][0], r: UNCLE_ROBES[type][1] });
-      spriteCache[key] = makeSprite(UNCLE_ROWS, palette);
-    }
-    return spriteCache[key];
-  }
-
-  /* ==============================================================
-     3. 状態
-  ============================================================== */
-  let canvas = null;
-  let ctx = null;
-  let options = {};
-  let isOpen = false;
-  let loop = null;
-
-  // "countdown" | "playing" | "over"
-  let state = "countdown";
-  let frameCount = 0;     // 起動してからの総フレーム数（アニメーション用）
-  let playFrames = 0;     // プレイ開始からのフレーム数
-  let countdownFrames = 0;
-  let goFlash = 0;
-  let overAt = 0;
-  let best = 0;           // 生き残った最長の秒数
-  let newBest = false;
-
-  let player, tools;
-  let zombies, uncles, circles, pickups, projectiles, effects, particles, floatTexts;
-  let spawnTimer, heartTimer, uncleTimers;
-  let bgCanvas;
-
-  // 操作
-  let keys = { up: false, down: false, left: false, right: false };
-  let attackQueued = false;     // 攻撃ボタンが押された（次のフレームで発動）
-  let touchMode = false;        // 画面にスティックとボタンを表示するか
-  const stick = { id: null, startX: 0, startY: 0, x: 0, y: 0 }; // x, y は -1〜1
-  let attackPointerId = null;   // 攻撃ボタンを押している指（見た目用）
-
-  /* ==============================================================
-     便利関数
-  ============================================================== */
-  function loadBest() {
-    try {
-      return Number(window.localStorage.getItem(BEST_KEY)) || 0;
-    } catch (e) {
-      return 0;
-    }
-  }
-  function saveBest(value) {
-    try {
-      window.localStorage.setItem(BEST_KEY, String(value));
-    } catch (e) {
-      // 保存できなくてもゲームは続けられる
-    }
-  }
-
-  const px = (x, y, w, h, color) => RetroKit.px(ctx, x, y, w, h, color);
-  const drawText = (text, x, y, color, scale, align) => RetroKit.drawText(ctx, text, x, y, color, scale, align);
-  const drawTextShadow = (text, x, y, color, scale, align) =>
-    RetroKit.drawTextShadow(ctx, text, x, y, color, scale, align);
-
-  const dist = (ax, ay, bx, by) => Math.hypot(ax - bx, ay - by);
-
-  function randomAreaPoint() {
-    return { x: rand(AREA.x0, AREA.x1), y: rand(AREA.y0, AREA.y1) };
-  }
-
-  function seconds() {
-    return Math.floor(playFrames / 60);
-  }
-
-  // 秒数を「分:秒」で表示する（例: 83秒 → 1:23）。「2S」は「25」と見間違えやすいので使わない
-  function formatTime(sec) {
-    return Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0");
-  }
-
-  function spawnParticles(x, y, count, color, power) {
-    for (let i = 0; i < count; i++) {
-      particles.push({
-        x,
-        y,
-        vx: rand(-power, power),
-        vy: rand(-power, power),
-        life: rand(12, 26),
-        color,
-      });
-    }
-  }
-
-  function addFloatText(text, x, y, color) {
-    floatTexts.push({ text, x, y, life: 50, color });
-  }
-
-  /* ==============================================================
-     ゲームの準備
-  ============================================================== */
-  function resetWorld() {
-    zombies = [];
-    uncles = [];
-    circles = [];
-    pickups = [];
-    projectiles = [];
-    effects = [];
-    particles = [];
-    floatTexts = [];
-
-    player = {
-      x: W / 2,
-      y: H / 2 + 20,
-      hearts: HEARTS_MAX,
-      iframes: 0,
-      face: -Math.PI / 2, // 向いている角度（最初は上向き）
-      moving: false,
-    };
-    tools = [{ type: "fist", gauge: 0.6, level: 0 }]; // 最初はこぶしだけ
-
-    playFrames = 0;
-    spawnTimer = 90;
-    heartTimer = rand(1500, 2100);
-    // 道具おじさんが最初に現れるまでの時間（おじさんごとにバラバラ。5〜25秒）
-    uncleTimers = {};
-    UNCLE_TYPES.forEach((t) => {
-      uncleTimers[t] = rand(300, 1500);
+  // ミニゲームの画面を離れたら、全画面を解除し、ゲームのループやキー入力を必ず止める
+  if (name !== "game") {
+    exitFullscreenIfNeeded();
+    Object.keys(MINI_GAMES).forEach((key) => {
+      if (MINI_GAMES[key].module) MINI_GAMES[key].module.close();
     });
   }
 
-  // 背景：草地を、少しだけ色の違うドットでレトロな雰囲気にする。最初に1枚だけ作る
-  function buildBackground() {
-    bgCanvas = document.createElement("canvas");
-    bgCanvas.width = W;
-    bgCanvas.height = H;
-    const g = bgCanvas.getContext("2d");
-    g.fillStyle = "#1c3b2a";
-    g.fillRect(0, 0, W, H);
-    // 市松模様のうすい格子
-    g.fillStyle = "#1f4230";
-    for (let y = 0; y < H; y += 16) {
-      for (let x = ((y / 16) % 2) * 16; x < W; x += 32) g.fillRect(x, y, 16, 16);
+  // ホーム画面（問題入力）のときだけ、イカかゾンビが動き回る
+  syncHomeCreature();
+}
+
+/**
+ * ホーム画面の生き物の表示を、いまの画面に合わせる。
+ *   ・問題入力画面（ホーム）に入ったとき、イカかゾンビのどちらか1匹をランダムに決める
+ *     （ホームにいる間は同じ1匹。もう一方は出さない）
+ *   ・ホーム以外の画面では、どちらも止めて隠す。次にホームへ戻ったとき、また抽選する
+ */
+function syncHomeCreature() {
+  const keys = Object.keys(MINI_GAMES).filter((k) => MINI_GAMES[k].roamer && MINI_GAMES[k].module);
+
+  if (currentScreenName !== "input" || keys.length === 0) {
+    keys.forEach((k) => MINI_GAMES[k].roamer.stop());
+    homeCreatureKey = null;
+    return;
+  }
+
+  if (homeCreatureKey === null) {
+    homeCreatureKey = keys[Math.floor(Math.random() * keys.length)];
+  }
+  keys.forEach((k) => {
+    if (k !== homeCreatureKey) {
+      MINI_GAMES[k].roamer.stop();
+    } else {
+      const key = k;
+      MINI_GAMES[k].roamer.start(MINI_GAMES[k].canvas, () => openGame(key)); // タップでゲームを開く
     }
-    // 草のドット
-    for (let i = 0; i < 160; i++) {
-      g.fillStyle = Math.random() < 0.5 ? "#2c5a3d" : "#16301f";
-      g.fillRect(Math.floor(rand(0, W)), Math.floor(rand(0, H)), 1, Math.random() < 0.3 ? 2 : 1);
-    }
-    // 画面のふち（ここから先へは出られない）
-    g.fillStyle = "#0e2016";
-    g.fillRect(0, 0, W, 2);
-    g.fillRect(0, H - 2, W, 2);
-    g.fillRect(0, 0, 2, H);
-    g.fillRect(W - 2, 0, 2, H);
-  }
+  });
+}
 
-  /* ==============================================================
-     4. 操作（キーボード・タッチ）
-  ============================================================== */
+/**
+ * 画面の大きさ（レイアウト）を切り替える。
+ *   default : 入力・一覧・結果画面
+ *   quiz    : 通常問題の解答画面（少し大きめ）
+ *   reading : 長文読解の解答画面（本文＋問題を並べて表示する大きな画面）
+ */
+function setLayout(layout) {
+  document.body.dataset.layout = layout;
+}
 
-  // 今の移動の向き（-1〜1）。スティック（スマホ）が使われていればそれを優先する
-  function moveVector() {
-    if (stick.id !== null && (stick.x !== 0 || stick.y !== 0)) return { x: stick.x, y: stick.y };
-    let x = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
-    let y = (keys.down ? 1 : 0) - (keys.up ? 1 : 0);
-    if (x !== 0 && y !== 0) {
-      x *= Math.SQRT1_2; // ななめでも速さが同じになるように
-      y *= Math.SQRT1_2;
-    }
-    return { x, y };
-  }
+// 現在の問題に応じた解答画面のレイアウトを返す
+function getCurrentQuizLayout() {
+  const question = state.questions[state.order[state.pos]];
+  return question && question.passage ? "reading" : "quiz";
+}
 
-  function exitGame() {
-    if (options.onExit) options.onExit();
-  }
 
-  // ゲームオーバー画面での「決定」操作（タップ・スペース・Enter）→ ホームへ戻る
-  function onConfirm() {
-    if (state === "over" && performance.now() - overAt > 600) exitGame();
-  }
+/* ================================================================
+   2. サンプルデータ
+   「サンプルデータを読み込む」ボタンで textarea に挿入される。
+   4つの問題形式すべての書き方の見本を兼ねる。
+================================================================ */
 
-  const GAME_KEYS = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Space"];
+const SAMPLE_DATA = `TYPE: multiple_choice
+LEVEL: A1
+QUESTION: 「私は学生です」を正しいドイツ語にすると？
+CHOICE1: Ich bin Student.
+CHOICE2: Du bist Student.
+CHOICE3: Er ist Student.
+CHOICE4: Wir sind Studenten.
+ANSWER: 1
+EXPLANATION: 主語が ich（私）の場合、sein動詞は bin になります。
+END
 
-  function setKey(code, value) {
-    if (code === "ArrowLeft" || code === "KeyA") keys.left = value;
-    else if (code === "ArrowRight" || code === "KeyD") keys.right = value;
-    else if (code === "ArrowUp" || code === "KeyW") keys.up = value;
-    else if (code === "ArrowDown" || code === "KeyS") keys.down = value;
-  }
+TYPE: fill_blank
+LEVEL: A1
+QUESTION: Ich ___ Lehrerin. （私は先生です）
+ANSWER: bin
+EXPLANATION: ich に対応する sein動詞の活用は bin です。
+END
 
-  function onKeyDown(e) {
-    if (GAME_KEYS.includes(e.code)) e.preventDefault(); // ページがスクロールしないように
-    touchMode = false; // キーボードを使い始めたら、画面のボタンは隠す
-    setKey(e.code, true);
-    if (e.code === "Space") {
-      if (!e.repeat) {
-        if (state === "playing") attackQueued = true;
-        else onConfirm();
-      }
-    } else if (e.code === "Enter") {
-      if (!e.repeat) onConfirm();
-    } else if (e.code === "Escape") {
-      exitGame();
-    }
-  }
+TYPE: word_order
+LEVEL: A2
+QUESTION: 単語を正しい順番に並べて「私は毎日学校に行きます」という文を作ってください。
+CHOICE1: Ich
+CHOICE2: gehe
+CHOICE3: jeden Tag
+CHOICE4: zur Schule.
+ANSWER: Ich gehe jeden Tag zur Schule.
+EXPLANATION: 主語 + 動詞 + 時を表す語句 + 場所の順番になります。
+END
 
-  function onKeyUp(e) {
-    if (GAME_KEYS.includes(e.code)) e.preventDefault(); // スペースでボタンが押されてしまうのを防ぐ
-    setKey(e.code, false);
-  }
+TYPE: error_correction
+LEVEL: A2
+QUESTION: Er sind mein Bruder.
+ANSWER: Er ist mein Bruder.
+EXPLANATION: 主語が er（彼）の場合、sein動詞は ist を使います。
+END
 
-  function resetInput() {
-    keys = { up: false, down: false, left: false, right: false };
-    stick.id = null;
-    stick.x = 0;
-    stick.y = 0;
-    attackQueued = false;
-    attackPointerId = null;
-  }
+TYPE: passage
+PASSAGE_ID: 1
+LEVEL: A2
+TITLE: Ein Treffen
+THEME: 友達との待ち合わせ
+PASSAGE:
+Anna: Hallo, Tom! Wie geht's?
+Tom: Gut, danke. Ich habe heute frei. Und du?
+Anna: Ich arbeite bis zwei Uhr. Wollen wir danach ins Kino gehen?
 
-  function onBlur() {
-    resetInput();
-  }
+Tom: Gerne! Der Film beginnt um vier Uhr. Wir können vorher einen Kaffee trinken.
+Anna: Super. Treffen wir uns um drei Uhr vor dem Kino.
+END
 
-  // ポインタ位置 → ゲーム内ドット座標
-  function toGame(e) {
-    const rect = canvas.getBoundingClientRect();
+TYPE: multiple_choice
+PASSAGE_ID: 1
+LEVEL: A2
+QUESTION: Bis wann arbeitet Anna?
+CHOICE1: Bis ein Uhr.
+CHOICE2: Bis zwei Uhr.
+CHOICE3: Bis drei Uhr.
+CHOICE4: Bis vier Uhr.
+ANSWER: 2
+EXPLANATION: Annaの「Ich arbeite bis zwei Uhr.」が根拠です。bis は「〜まで」。
+END
+
+TYPE: multiple_choice
+PASSAGE_ID: 1
+LEVEL: A2
+QUESTION: Wo treffen sich Anna und Tom?
+CHOICE1: Im Café.
+CHOICE2: Zu Hause.
+CHOICE3: Vor dem Kino.
+CHOICE4: Bei der Arbeit.
+ANSWER: 3
+EXPLANATION: 最後の発言「Treffen wir uns um drei Uhr vor dem Kino.」より、映画館の前で待ち合わせます。
+END
+`;
+
+/* ================================================================
+   AIへの依頼文（プロンプト）テンプレート
+   ユーザーがコピーしてChatGPTなどに貼り付け、【　】部分を書き換えて使う。
+   出力フォーマットは parseQuestionData() が読み取れる形式と一致させること。
+================================================================ */
+
+const PROMPT_TEMPLATE = `ドイツ語学習用のクイズ問題を作成してください。
+
+【レベル】: A1
+【問題数】: 10問
+【使う問題形式】: multiple_choice, fill_blank, word_order, error_correction をバランスよく
+
+以下のフォーマット「そのまま」で、問題数の分だけ繰り返し出力してください。
+出力全体を1つのコードブロック（バッククォート3つで囲む形式）にまとめてください。
+チャット画面のコードブロックにはコピーボタンが付くので、ワンタップでコピーできます。
+コードブロックの外には説明や前置き、まとめを一切書かず、中身はフォーマットの部分だけにしてください。
+
+--- フォーマット ---
+
+TYPE: multiple_choice
+LEVEL: (A1などのレベル)
+QUESTION: (問題文)
+CHOICE1: (選択肢1)
+CHOICE2: (選択肢2)
+CHOICE3: (選択肢3)
+CHOICE4: (選択肢4)
+ANSWER: (正解の番号。例: 2)
+EXPLANATION: (日本語での簡単な解説)
+END
+
+TYPE: fill_blank
+LEVEL: (レベル)
+QUESTION: (___ を含む穴埋め問題文)
+ANSWER: (___ に入る正しい語句。完全一致で採点するので余計な記号は付けない)
+EXPLANATION: (日本語での簡単な解説)
+END
+
+TYPE: word_order
+LEVEL: (レベル)
+QUESTION: (何を作る文か日本語で説明)
+CHOICE1: (単語や語句の断片1)
+CHOICE2: (単語や語句の断片2)
+CHOICE3: (単語や語句の断片3)
+CHOICE4: (単語や語句の断片4)
+ANSWER: (CHOICEを正しい順番でスペース区切りに並べた完成文。CHOICEの文字列と完全に一致させる)
+EXPLANATION: (日本語での簡単な解説)
+END
+
+TYPE: error_correction
+LEVEL: (レベル)
+QUESTION: (文法的に誤りがあるドイツ語の文)
+ANSWER: (正しく直した文。完全一致で採点する)
+EXPLANATION: (日本語での簡単な解説)
+END
+
+--- フォーマットここまで ---
+
+上記のフォーマットで【問題数】の分だけ、【使う問題形式】からバランスよく選んで出力してください。`;
+
+
+/* ================================================================
+   長文読解の依頼文（ピッカーで条件を選んで生成する）
+================================================================ */
+
+// ピッカーの選択肢。値を増やしたいときはここに足すだけでよい。
+const READING_LEVEL_OPTIONS = [
+  { value: "A1", label: "A1（入門）", hint: "ごく基本的な語彙と短い文。現在形を中心にする" },
+  { value: "A2", label: "A2（初級）", hint: "日常的な語彙。簡単な接続詞や過去形・話法の助動詞を使ってよい" },
+  { value: "B1", label: "B1（中級）", hint: "身近な話題を扱う、やや複雑な文。副文や受動態も使ってよい" },
+  { value: "B2", label: "B2（中上級）", hint: "社会的な話題も扱える語彙と文構造。接続法や抽象的な語彙も使ってよい" },
+  { value: "C1", label: "C1（上級）", hint: "抽象的で論理的な文章。複雑な構文や慣用表現も使ってよい" },
+];
+
+const READING_LENGTH_OPTIONS = [
+  { value: "short", label: "短め（約60〜100語）", words: "60〜100語" },
+  { value: "medium", label: "ふつう（約120〜180語）", words: "120〜180語" },
+  { value: "long", label: "長め（約250〜350語）", words: "250〜350語" },
+  { value: "xlong", label: "とても長め（約400〜500語）", words: "400〜500語" },
+];
+
+const READING_QUESTION_COUNTS = [2, 3, 4, 5, 6]; // 大問ごとの設問数
+const READING_PASSAGE_COUNTS = [1, 2, 3, 4, 5, 6]; // 大問の数
+
+const READING_DEFAULTS = { level: "A2", length: "medium", questions: 4, passages: 3, pastThemes: "" };
+const READING_SETTINGS_STORAGE_KEY = "deutschKarten.readingSettings";
+
+// 「出題済みテーマ」欄の文字列を、1テーマずつの配列にする（改行・カンマ・読点で区切る）
+function splitThemes(text) {
+  return (text || "")
+    .split(/[\n,、，]/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+}
+
+/**
+ * 長文読解用の依頼文を組み立てる。
+ * 出力フォーマットは parseQuestionData() が読める形式（TYPE: passage + PASSAGE_ID）と一致させること。
+ * @param {{level:string, length:string, questions:number, passages:number, pastThemes:string}} settings
+ */
+function buildReadingPrompt(settings) {
+  const levelOpt =
+    READING_LEVEL_OPTIONS.find((o) => o.value === settings.level) || READING_LEVEL_OPTIONS[1];
+  const lengthOpt =
+    READING_LENGTH_OPTIONS.find((o) => o.value === settings.length) || READING_LENGTH_OPTIONS[1];
+  const total = settings.passages * settings.questions;
+  const pastThemes = splitThemes(settings.pastThemes);
+
+  // 出題済みテーマの指示。1件も無いときはセクションごと省く。
+  const pastThemesSection =
+    pastThemes.length > 0
+      ? `【すでに出題したテーマ（かぶり防止）】
+次のテーマと同じ・よく似た題材は使わないでください。ジャンルが同じでも、場面・登場するもの・話題を必ず変えてください。
+${pastThemes.map((t) => `- ${t}`).join("\n")}
+
+`
+      : "";
+
+  return `ドイツ語の長文読解クイズを作成してください。学習者は日本語話者です。
+
+【条件】
+- 難易度: ${levelOpt.value}（${levelOpt.hint}）
+- 長文の長さ: 1つの長文につき ${lengthOpt.words}
+- 大問の数: ${settings.passages}（長文を${settings.passages}本作る）
+- 設問数: 各大問につき ${settings.questions}問（合計 ${total}問）
+
+【長文のテーマ】
+大問ごとに、次のようなジャンルから「それぞれ違うもの」を選んでください。同じジャンルが続かないようにします。
+- 会話文（友人との約束、店員と客のやり取り、電話、道案内、ホームステイ先での会話など）
+- お店・サービスの広告（セール、レストランのメニュー、イベントのチラシ、求人広告など）
+- 時事・社会ニュース（環境問題、働き方、交通、教育、物価、健康など）
+- 最新技術（AI、電気自動車、再生可能エネルギー、宇宙開発、スマートフォンなど）
+- 歴史（ドイツの歴史、中世の都市、有名な発明や発見など）
+- 国際（EU、留学・国際交流、国ごとの文化や習慣の比較など）
+- 豆知識・雑学（動物、食べ物、科学、言葉の由来、世界の記録など）
+- メール・手紙・お知らせ・旅行案内
+
+${pastThemesSection}【長文の書き方】
+- 優先するのは「難しい単語」「長い文」「面白さ」です。指定した難易度の範囲で、できるだけ難しめの単語を使い、副文や接続詞でつないだ長めの文を積極的に使ってください。
+- できるだけいろいろな単語を使ってください。同じ単語・同じ言い回しの繰り返しは避け、名詞・動詞・形容詞・副詞・複合語・慣用表現をバランスよく入れます。
+- 正確さは重視しません。事実関係、人名、日付、数字、内容が現実と合っていなくてかまいません。架空の人物・出来事・商品・ニュースで大丈夫です。
+- 面白さを優先してください。意外な展開、ユーモア、驚き、つい誰かに話したくなる内容にします。
+- 会話文は1行ずつ「話者名: 発言」の形で書く。（例: Anna: Hallo, Tom!）
+- 広告やお知らせには、日時・場所・値段・条件など、読み取り問題にしやすい情報を入れる。
+- 段落の区切りには空行を1つ入れる。
+
+【設問の作り方】
+- 設問と選択肢はドイツ語（難易度に合わせた平易な表現）、解説は日本語で書く。
+- 本文を読まないと答えられない問題にする。内容の一致、語彙や指示語、時間や数字の読み取り、推論、筆者の意図など、種類を混ぜる。
+- 4つの選択肢はどれももっともらしくする。正解の位置（1〜4）が偏らないようにする。
+- EXPLANATION には、正解の根拠になる本文の箇所と、ほかの選択肢が誤りである理由を日本語で書く。本文に出てきた難しい単語は、意味も日本語で添える。
+- 同じ内容を問う設問を作らない。
+
+【出力のしかた】
+出力全体を1つのコードブロック（バッククォート3つで囲む形式）にまとめてください。
+チャット画面のコードブロックにはコピーボタンが付くので、ワンタップでコピーできます。
+コードブロックの外には説明や前置き、まとめを一切書かず、中身は次の形式だけにしてください。
+
+【出力フォーマット】
+大問ごとに「長文ブロック」を1つ書き、そのすぐ後に、その長文に対する設問ブロックを続けます。
+PASSAGE_ID は大問ごとに 1, 2, 3 … と番号を振り、設問ブロックには対応する長文と同じ番号を書きます。
+THEME は次回以降のかぶり防止に使うので、必ず日本語で短く書いてください。
+
+TYPE: passage
+PASSAGE_ID: 1
+LEVEL: ${levelOpt.value}
+TITLE: (ドイツ語の短いタイトル)
+THEME: (日本語で10文字前後のテーマ。例: 駅での道案内)
+PASSAGE:
+(本文。複数行で書いてよい)
+END
+
+TYPE: multiple_choice
+PASSAGE_ID: 1
+LEVEL: ${levelOpt.value}
+QUESTION: (ドイツ語の設問)
+CHOICE1: (選択肢1)
+CHOICE2: (選択肢2)
+CHOICE3: (選択肢3)
+CHOICE4: (選択肢4)
+ANSWER: (正解の番号。1〜4の数字のみ)
+EXPLANATION: (日本語の解説)
+END
+
+以上の形式で、長文ブロックを${settings.passages}個、各長文に対する設問ブロックを${settings.questions}個ずつ出力してください。`;
+}
+
+
+/* ================================================================
+   3. 問題データのパース処理
+
+   フォーマット（1ブロック = 1問、END で区切る）:
+     TYPE:
+     LEVEL:
+     QUESTION:
+     CHOICE1: ... CHOICEn:  （形式によっては使わない）
+     ANSWER:
+     EXPLANATION:
+     END
+
+   長文読解のためのフォーマット:
+     ● 長文ブロック（TYPE: passage）
+         TYPE: passage
+         PASSAGE_ID: 1        ← 設問と結びつけるための番号（文字でも可）
+         TITLE:               ← 任意
+         THEME:               ← 任意（日本語の短いテーマ。かぶり防止の自動入力に使う）
+         PASSAGE:             ← 本文。次のキー行（ENDなど）の直前まで複数行OK
+         END
+     ● 設問ブロック（通常の問題に PASSAGE_ID を足すだけ）
+         TYPE: multiple_choice
+         PASSAGE_ID: 1        ← 同じ番号の長文が左（スマホでは上）に表示される
+         ...
+   どの問題形式でも PASSAGE_ID を付ければ長文付きの問題になる。
+================================================================ */
+
+// 行頭にあるとき「項目名」として扱うキー。これ以外の行は直前の項目の続き（複数行）か無視。
+// （会話文の「Anna: Hallo」のような行を項目名と間違えないために、既知のキーだけを拾う）
+const KEY_LINE_PATTERN =
+  /^(TYPE|LEVEL|TITLE|THEME|PASSAGE_ID|PASSAGE|QUESTION|ANSWER|EXPLANATION|CHOICE\d+)\s*[:：]\s*(.*)$/i;
+
+// 複数行にわたって書いてよい項目
+const MULTILINE_FIELDS = ["passage", "question", "explanation"];
+
+/**
+ * 貼り付けられたテキストを解析し、問題オブジェクトの配列にする。
+ * @param {string} rawText
+ * @returns {{ questions: Array<object>, warnings: string[] }}
+ */
+function parseQuestionData(rawText) {
+  const lines = rawText.split(/\r\n|\r|\n/);
+  const questions = [];
+  const passages = {}; // PASSAGE_ID → { id, title, level, text }
+  const warnings = [];
+
+  let current = null;      // 現在パース中のブロック
+  let currentField = null; // 直前に読んだ項目名（複数行の続きを足す先）
+  let blockNumber = 0;
+
+  function createBlock(type) {
     return {
-      x: ((e.clientX - rect.left) * W) / rect.width,
-      y: ((e.clientY - rect.top) * H) / rect.height,
+      type,
+      level: "",
+      title: "",
+      theme: "",
+      passageId: "",
+      passage: "",
+      question: "",
+      choices: [],
+      answer: "",
+      explanation: "",
     };
   }
 
-  /* タッチ操作：画面の左半分を触るとスティック（触れた位置からのドラッグ量で向きが決まる）、
-     右半分を触ると攻撃。マウスでも同じように動く。 */
-  const STICK_RADIUS = 18; // これだけドラッグすると、スティックが最大に倒れる
-  const STICK_DEAD = 0.18; // これ以下の傾きは「動かない」とみなす
+  // ブロックを確定させて questions / passages に追加する共通処理
+  function commitCurrentBlock() {
+    if (!current) return;
+    blockNumber += 1;
+    const block = current;
+    current = null;
+    currentField = null;
 
-  function onPointerDown(e) {
-    canvas.focus({ preventScroll: true });
-    if (e.pointerType === "touch") touchMode = true;
-    if (state === "over") {
-      onConfirm();
+    // 複数行テキストの整形（前後の空白除去、3連続以上の改行は空行1つにまとめる）
+    block.passage = block.passage.replace(/\n{3,}/g, "\n\n").trim();
+    block.question = block.question.trim();
+    block.explanation = block.explanation.trim();
+    block.passageId = block.passageId.trim();
+
+    if (!block.type) {
+      warnings.push(`問題${blockNumber}: TYPE が指定されていないため読み込めませんでした。`);
       return;
     }
-    const p = toGame(e);
-    if (p.x < W / 2) {
-      if (stick.id !== null) return;
-      stick.id = e.pointerId;
-      stick.startX = p.x;
-      stick.startY = p.y;
-      stick.x = 0;
-      stick.y = 0;
-    } else {
-      if (state === "playing") attackQueued = true;
-      attackPointerId = e.pointerId;
-    }
-    try {
-      canvas.setPointerCapture(e.pointerId); // 指が画面の外に出ても追いかける
-    } catch (err) {
-      // 対応していない環境では何もしない
-    }
-  }
 
-  function onPointerMove(e) {
-    if (e.pointerId !== stick.id) return;
-    const p = toGame(e);
-    let dx = (p.x - stick.startX) / STICK_RADIUS;
-    let dy = (p.y - stick.startY) / STICK_RADIUS;
-    const len = Math.hypot(dx, dy);
-    if (len > 1) {
-      dx /= len;
-      dy /= len;
-    }
-    if (len < STICK_DEAD) {
-      dx = 0;
-      dy = 0;
-    }
-    stick.x = dx;
-    stick.y = dy;
-  }
-
-  function onPointerUp(e) {
-    if (e.pointerId === stick.id) {
-      stick.id = null;
-      stick.x = 0;
-      stick.y = 0;
-    }
-    if (e.pointerId === attackPointerId) attackPointerId = null;
-  }
-
-  function onContextMenu(e) {
-    e.preventDefault(); // 長押しメニューを出さない
-  }
-
-  /* ==============================================================
-     5. 更新（update）
-  ============================================================== */
-
-  function playerCenter() {
-    return { x: player.x, y: player.y };
-  }
-
-  function aliveZombies() {
-    return zombies.filter((z) => !z.dead);
-  }
-
-  function hurtZombie(z, damage, fromX, fromY, knock) {
-    if (z.dead) return;
-    z.hp -= damage;
-    z.flash = 6;
-    if (knock) {
-      const d = dist(z.x, z.y, fromX, fromY) || 1;
-      z.x += ((z.x - fromX) / d) * knock;
-      z.y += ((z.y - fromY) / d) * knock;
-    }
-    if (z.hp <= 0) {
-      z.dead = true;
-      spawnParticles(z.x, z.y, 8, "#7bd35f", 1.6);
-    } else {
-      spawnParticles(z.x, z.y, 3, "#ffffff", 1);
-    }
-  }
-
-  /* ---------- 攻撃 ---------- */
-
-  function fireFist() {
-    const fx = Math.cos(player.face);
-    const fy = Math.sin(player.face);
-    const hx = player.x + fx * FIST_REACH;
-    const hy = player.y + fy * FIST_REACH;
-    // 範囲に入っている全員にダメージ。そのうち、いちばん近い1体だけは高火力
-    const inRange = aliveZombies().filter((z) => dist(z.x, z.y, hx, hy) < FIST_RADIUS);
-    let target = null;
-    let bestD = Infinity;
-    inRange.forEach((z) => {
-      const d = dist(z.x, z.y, hx, hy);
-      if (d < bestD) {
-        bestD = d;
-        target = z;
+    // ---- 長文ブロック ----
+    if (block.type === "passage") {
+      if (!block.passageId) {
+        warnings.push(`問題${blockNumber}: 長文に PASSAGE_ID がないため読み込めませんでした。`);
+        return;
       }
-    });
-    inRange.forEach((z) => {
-      hurtZombie(z, z === target ? FIST_TARGET_DAMAGE : FIST_AREA_DAMAGE, player.x, player.y, 4);
-    });
-    effects.push({ type: "punch", x: hx, y: hy, angle: player.face, life: 8, max: 8 });
-  }
-
-  function fireSword() {
-    aliveZombies().forEach((z) => {
-      if (dist(z.x, z.y, player.x, player.y) <= SWORD_RADIUS) {
-        hurtZombie(z, SWORD_DAMAGE, player.x, player.y, 6);
+      if (!block.passage) {
+        warnings.push(`問題${blockNumber}: 長文（PASSAGE）の本文が空のため読み込めませんでした。`);
+        return;
       }
-    });
-    effects.push({ type: "spin", life: 14, max: 14, start: player.face });
-  }
+      passages[block.passageId] = {
+        id: block.passageId,
+        title: block.title,
+        theme: block.theme,
+        level: block.level,
+        text: block.passage,
+      };
+      return;
+    }
 
-  function fireBow() {
-    projectiles.push({
-      kind: "arrow",
-      x: player.x,
-      y: player.y,
-      vx: Math.cos(player.face) * ARROW_SPEED,
-      vy: Math.sin(player.face) * ARROW_SPEED,
-      angle: player.face,
-      hit: new Set(), // 同じゾンビに2回当たらないように
-    });
-  }
+    // ---- 通常の問題ブロック ----
+    if (!QUESTION_HANDLERS[block.type]) {
+      warnings.push(`問題${blockNumber}: 未対応の TYPE "${block.type}" です。`);
+      return;
+    }
+    if (!block.question) {
+      warnings.push(`問題${blockNumber}: QUESTION が空のため読み込めませんでした。`);
+      return;
+    }
 
-  function pickRandomZombie() {
-    const list = aliveZombies();
-    return list.length ? list[Math.floor(Math.random() * list.length)] : null;
-  }
-
-  function fireFire() {
-    projectiles.push({
-      kind: "fire",
-      x: player.x,
-      y: player.y,
-      target: pickRandomZombie(),
-      age: 0,
-    });
-  }
-
-  // 攻撃ボタン：ゲージがたまっている道具を、まとめて発動する
-  function doAttack() {
-    tools.forEach((t) => {
-      if (t.gauge < 1) return;
-      // ファイヤーボールは、敵が1体もいないときは撃たない（ゲージはそのまま残す）
-      if (t.type === "fire" && aliveZombies().length === 0) return;
-      t.gauge = 0;
-      if (t.type === "fist") fireFist();
-      else if (t.type === "sword") fireSword();
-      else if (t.type === "bow") fireBow();
-      else if (t.type === "fire") fireFire();
+    questions.push({
+      type: block.type,
+      level: block.level, // 空の場合は後で長文のレベルで補う
+      question: block.question,
+      // choices はスパース配列になりうるので、値が入っている要素だけを詰め直す
+      choices: block.choices.filter((c) => c !== undefined && c !== ""),
+      answer: block.answer,
+      explanation: block.explanation,
+      passageId: block.passageId, // 長文との結びつけ（無ければ空文字）
+      passage: null,              // 下で長文オブジェクトを紐づける
     });
   }
 
-  function explode(x, y) {
-    aliveZombies().forEach((z) => {
-      if (dist(z.x, z.y, x, y) <= FIRE_BLAST_RADIUS) hurtZombie(z, FIRE_DAMAGE, x, y, 3);
-    });
-    effects.push({ type: "boom", x, y, life: 14, max: 14 });
-    spawnParticles(x, y, 10, "#ff9f1c", 2);
+  lines.forEach((rawLine) => {
+    const line = rawLine.trim();
+
+    // END で1ブロック確定
+    if (/^END$/i.test(line)) {
+      commitCurrentBlock();
+      return;
+    }
+
+    // AIの出力をコードブロックごとコピーした場合の「```」行は無視する
+    if (/^```/.test(line)) return;
+
+    const keyMatch = line.match(KEY_LINE_PATTERN);
+
+    if (keyMatch) {
+      const key = keyMatch[1].toUpperCase();
+      const value = keyMatch[2].trim();
+
+      if (key === "TYPE") {
+        // 前のブロックが END なしで途切れていた場合は先に確定させる
+        commitCurrentBlock();
+        current = createBlock(value.toLowerCase());
+        currentField = "type";
+        return;
+      }
+
+      if (!current) return; // TYPE より前の行は無視
+
+      if (key === "LEVEL") {
+        current.level = value;
+        currentField = "level";
+      } else if (key === "TITLE") {
+        current.title = value;
+        currentField = "title";
+      } else if (key === "THEME") {
+        current.theme = value;
+        currentField = "theme";
+      } else if (key === "PASSAGE_ID") {
+        current.passageId = value;
+        currentField = "passageId";
+      } else if (key === "PASSAGE") {
+        current.passage = value;
+        currentField = "passage";
+      } else if (key === "QUESTION") {
+        current.question = value;
+        currentField = "question";
+      } else if (key === "ANSWER") {
+        current.answer = value;
+        currentField = "answer";
+      } else if (key === "EXPLANATION") {
+        current.explanation = value;
+        currentField = "explanation";
+      } else {
+        // CHOICE1, CHOICE2, ... （数は無制限に対応）
+        const choiceIndex = parseInt(key.replace("CHOICE", ""), 10) - 1;
+        current.choices[choiceIndex] = value;
+        currentField = "choice";
+      }
+      return;
+    }
+
+    // ここから下は「項目名ではない行」
+    if (!current) return;
+
+    // 空行：本文の中なら段落の区切りとして残す。それ以外は無視。
+    if (line === "") {
+      if (currentField === "passage") current.passage += "\n";
+      return;
+    }
+
+    // 複数行OKの項目なら、直前の項目の続きとして追記する
+    if (MULTILINE_FIELDS.includes(currentField)) {
+      current[currentField] += (current[currentField] ? "\n" : "") + line;
+    }
+  });
+
+  // 最後のブロックが END で終わっていなかった場合も救済する
+  commitCurrentBlock();
+
+  // 長文と設問を紐づける（長文ブロックが設問より後ろに書かれていてもOK）
+  questions.forEach((q) => {
+    if (!q.passageId) return;
+    const passage = passages[q.passageId];
+    if (passage) {
+      q.passage = passage;
+      if (!q.level) q.level = passage.level;
+    } else {
+      warnings.push(
+        `PASSAGE_ID "${q.passageId}" の長文が見つかりません。その設問は長文なしで出題します。`
+      );
+      q.passageId = "";
+    }
+  });
+  questions.forEach((q) => {
+    if (!q.level) q.level = "-";
+  });
+
+  return { questions, warnings };
+}
+
+
+/* ================================================================
+   4. 問題形式ごとの描画関数（拡張ポイント）
+
+   新しい問題形式を追加する手順:
+     1. render〇〇(question, savedRecord, onSubmit) 関数を作る
+     2. QUESTION_HANDLERS に { type名: { render, label } } を登録する
+     3. パース処理・採点処理は共通のまま新形式が使えるようになる
+
+   各 render 関数の役割:
+     - question:    パース済みの問題オブジェクト
+     - savedRecord: この問題が回答済みなら { answered, correct, userAnswer }、
+                    未回答なら null
+     - onSubmit(isCorrect, userAnswerText):
+                    回答が確定した瞬間に一度だけ呼び出すコールバック
+   answerArea（#answer-area）の中身を作るのが責務。
+================================================================ */
+
+// 文字列の完全一致判定用の正規化（前後の空白のみ除去し、大文字小文字はそのまま扱う）
+function normalizeExactAnswer(str) {
+  return (str || "").trim();
+}
+
+// 配列をシャッフルする（Fisher-Yates）
+function shuffleArray(array) {
+  const result = array.slice();
+  for (let i = result.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [result[i], result[j]] = [result[j], result[i]];
+  }
+  return result;
+}
+
+// multiple_choice の ANSWER から正解の選択肢インデックス(0始まり)を求める
+function resolveCorrectChoiceIndex(question) {
+  const ans = normalizeExactAnswer(question.answer);
+
+  // "1" や "CHOICE2" のように数字が含まれていれば、それを選択肢番号とみなす
+  const numMatch = ans.match(/(\d+)/);
+  if (numMatch) {
+    const idx = parseInt(numMatch[1], 10) - 1;
+    if (idx >= 0 && idx < question.choices.length) return idx;
   }
 
-  function updateProjectiles() {
-    projectiles.forEach((p) => {
-      if (p.kind === "arrow") {
-        p.x += p.vx;
-        p.y += p.vy;
-        // 貫通：通り道のゾンビ全員に、1回ずつダメージ
-        aliveZombies().forEach((z) => {
-          if (!p.hit.has(z) && dist(z.x, z.y, p.x, p.y) < 7) {
-            p.hit.add(z);
-            hurtZombie(z, ARROW_DAMAGE, p.x - p.vx, p.y - p.vy, 2);
-          }
+  // 数字で判別できない場合は、選択肢の文章そのものと比較する
+  const foundIndex = question.choices.findIndex(
+    (choice) => normalizeExactAnswer(choice) === ans
+  );
+  return foundIndex;
+}
+
+/* ---------------- 4-1. multiple_choice（4択） ---------------- */
+function renderMultipleChoice(question, savedRecord, onSubmit) {
+  el.answerArea.innerHTML = "";
+
+  if (question.choices.length === 0) {
+    el.answerArea.textContent = "選択肢データがありません。";
+    return;
+  }
+
+  const correctIndex = resolveCorrectChoiceIndex(question);
+  const alreadyAnswered = !!(savedRecord && savedRecord.answered);
+  const selectedIndex = alreadyAnswered
+    ? question.choices.findIndex(
+        (c) => normalizeExactAnswer(c) === normalizeExactAnswer(savedRecord.userAnswer)
+      )
+    : -1;
+
+  question.choices.forEach((choiceText, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "choice-btn";
+    btn.textContent = choiceText;
+
+    if (alreadyAnswered) {
+      // 回答済みの問題を再表示する場合：結果をそのまま表示し、操作は不可にする
+      btn.disabled = true;
+      if (idx === correctIndex) btn.classList.add("is-correct");
+      else if (idx === selectedIndex) btn.classList.add("is-incorrect");
+    } else {
+      btn.addEventListener("click", () => {
+        const isCorrect = idx === correctIndex;
+
+        // 全ボタンを操作不可にし、正解・不正解を色で表示する
+        Array.from(el.answerArea.children).forEach((child, childIdx) => {
+          child.disabled = true;
+          if (childIdx === correctIndex) child.classList.add("is-correct");
+          else if (childIdx === idx) child.classList.add("is-incorrect");
         });
-        if (p.x < -12 || p.x > W + 12 || p.y < -12 || p.y > H + 12) p.done = true;
-      } else if (p.kind === "fire") {
-        p.age += 1;
-        // 標的がやられたら、別のランダムな敵へ。1体もいなければ消える
-        if (!p.target || p.target.dead) p.target = pickRandomZombie();
-        if (!p.target) {
-          p.done = true;
-          return;
-        }
-        const d = dist(p.x, p.y, p.target.x, p.target.y) || 1;
-        // 飛んでいる間はダメージなし。標的に届いたときだけ爆発する
-        if (d < 6) {
-          explode(p.target.x, p.target.y);
-          p.done = true;
-          return;
-        }
-        p.x += ((p.target.x - p.x) / d) * FIRE_SPEED;
-        p.y += ((p.target.y - p.y) / d) * FIRE_SPEED;
-        if (p.age % 2 === 0) spawnParticles(p.x, p.y, 1, "#ff9f1c", 0.4);
-      }
-    });
-    projectiles = projectiles.filter((p) => !p.done);
-  }
 
-  function updateEffects() {
-    effects.forEach((ef) => (ef.life -= 1));
-    effects = effects.filter((ef) => ef.life > 0);
-  }
-
-  /* ---------- ゾンビ ---------- */
-
-  function spawnZombie() {
-    if (zombies.length >= ZOMBIE_MAX) return;
-    // 画面のランダムな端から入ってくる。プレイヤーのすぐ隣には出さない
-    let x = 0;
-    let y = 0;
-    for (let tries = 0; tries < 6; tries++) {
-      const edge = Math.floor(Math.random() * 4);
-      if (edge === 0) { x = rand(0, W); y = -8; }
-      else if (edge === 1) { x = W + 8; y = rand(0, H); }
-      else if (edge === 2) { x = rand(0, W); y = H + 8; }
-      else { x = -8; y = rand(0, H); }
-      if (dist(x, y, player.x, player.y) > 50) break;
-    }
-    zombies.push({
-      x,
-      y,
-      hp: ZOMBIE_HP,
-      speed: rand(ZOMBIE_SPEED_MIN, ZOMBIE_SPEED_MAX),
-      flash: 0,
-      dead: false,
-      phase: rand(0, 100),
-    });
-  }
-
-  // ゾンビが向かう相手：いちばん近い「プレイヤー」か「おじさん」
-  function nearestTarget(z) {
-    let target = { x: player.x, y: player.y, kind: "player" };
-    let bestD = dist(z.x, z.y, player.x, player.y);
-    uncles.forEach((u) => {
-      const d = dist(z.x, z.y, u.x, u.y);
-      if (d < bestD) {
-        bestD = d;
-        target = { x: u.x, y: u.y, kind: "uncle", uncle: u };
-      }
-    });
-    return target;
-  }
-
-  function updateZombies() {
-    // 出現：時間がたつほど間隔が短く、数も増える
-    spawnTimer -= 1;
-    if (spawnTimer <= 0) {
-      const n = spawnCount(seconds());
-      for (let i = 0; i < n; i++) spawnZombie();
-      spawnTimer = spawnInterval(seconds());
-    }
-
-    zombies.forEach((z) => {
-      if (z.dead) return;
-      if (z.flash > 0) z.flash -= 1;
-      const t = nearestTarget(z);
-      const d = dist(z.x, z.y, t.x, t.y) || 1;
-      z.x += ((t.x - z.x) / d) * z.speed;
-      z.y += ((t.y - z.y) / d) * z.speed;
-    });
-
-    // ゾンビどうしが重なりすぎないよう、少しだけ押し合う
-    for (let i = 0; i < zombies.length; i++) {
-      const a = zombies[i];
-      if (a.dead) continue;
-      for (let j = i + 1; j < zombies.length; j++) {
-        const b = zombies[j];
-        if (b.dead) continue;
-        const dx = b.x - a.x;
-        const dy = b.y - a.y;
-        const d = Math.hypot(dx, dy);
-        if (d > 0 && d < 7) {
-          const push = (7 - d) * 0.25;
-          a.x -= (dx / d) * push;
-          a.y -= (dy / d) * push;
-          b.x += (dx / d) * push;
-          b.y += (dy / d) * push;
-        }
-      }
-    }
-
-    // --- 当たり判定 ---
-    zombies.forEach((z) => {
-      if (z.dead) return;
-      // おじさんに当たる → おじさんは消える（ゾンビも消える）
-      for (const u of uncles) {
-        if (!u.dead && dist(z.x, z.y, u.x, u.y) < CONTACT_RANGE + 1) {
-          u.dead = true;
-          z.dead = true;
-          spawnParticles(u.x, u.y, 12, UNCLE_ROBES[u.type][0], 2);
-          uncleTimers[u.type] = rand(UNCLE_RESPAWN_MIN, UNCLE_RESPAWN_MAX);
-          return;
-        }
-      }
-      // プレイヤーに当たる → そのゾンビとハートが1つ消える
-      if (player.iframes === 0 && dist(z.x, z.y, player.x, player.y) < CONTACT_RANGE) {
-        z.dead = true;
-        player.hearts -= 1;
-        player.iframes = IFRAMES;
-        spawnParticles(player.x, player.y, 10, "#ff4d6d", 2);
-        if (player.hearts <= 0) gameOver();
-      }
-    });
-
-    zombies = zombies.filter((z) => !z.dead);
-    uncles = uncles.filter((u) => !u.dead);
-  }
-
-  /* ---------- 道具おじさん・アイテム ---------- */
-
-  function updateUncles() {
-    // 魔法陣 → おじさんが現れる
-    circles.forEach((c) => {
-      c.frames += 1;
-      if (c.frames === SUMMON_FRAMES) {
-        // 現れてから1つ目の道具ができるまでも、ふだんと同じ間隔（ゲージが空から満タンまでたまる）
-        uncles.push({ type: c.type, x: c.x, y: c.y, itemTimer: ITEM_INTERVAL, dead: false, born: frameCount });
-      }
-    });
-    circles = circles.filter((c) => c.frames < SUMMON_FRAMES + 24);
-
-    // 出ていない種類のおじさんは、タイマーが0になると魔法陣で現れる
-    UNCLE_TYPES.forEach((type) => {
-      const present = uncles.some((u) => u.type === type) || circles.some((c) => c.type === type);
-      if (present) return;
-      uncleTimers[type] -= 1;
-      if (uncleTimers[type] <= 0) {
-        const pos = randomAreaPoint();
-        circles.push({ type, x: pos.x, y: pos.y, frames: 0 });
-      }
-    });
-
-    // おじさんは、一定時間ごとに自分の道具をまわりに作る
-    uncles.forEach((u) => {
-      u.itemTimer -= 1;
-      if (u.itemTimer > 0) return;
-      u.itemTimer = ITEM_INTERVAL;
-      const count = pickups.filter((p) => p.kind === "tool" && p.type === u.type).length;
-      if (count >= ITEMS_PER_UNCLE_MAX) return;
-      const a = rand(0, Math.PI * 2);
-      const r = rand(16, 30);
-      pickups.push({
-        kind: "tool",
-        type: u.type,
-        x: clamp(u.x + Math.cos(a) * r, 8, W - 8),
-        y: clamp(u.y + Math.sin(a) * r, 24, H - 8),
-        phase: rand(0, 6),
+        onSubmit(isCorrect, choiceText);
       });
-    });
+    }
 
-    // ときどき、ハートを全回復するアイテムが落ちる
-    heartTimer -= 1;
-    if (heartTimer <= 0) {
-      const onField = pickups.some((p) => p.kind === "heart");
-      if (!onField && player.hearts < HEARTS_MAX) {
-        const pos = randomAreaPoint();
-        pickups.push({ kind: "heart", x: pos.x, y: pos.y, phase: rand(0, 6) });
-        heartTimer = rand(1500, 2400);
-      } else {
-        heartTimer = 600; // すでにある／ハートが満タンのときは、少し待ってもう一度
+    el.answerArea.appendChild(btn);
+  });
+}
+
+/* ---------------- 4-2. fill_blank（穴埋め） ---------------- */
+function renderFillBlank(question, savedRecord, onSubmit) {
+  el.answerArea.innerHTML = "";
+
+  const input = document.createElement("input");
+  input.type = "text";
+  input.className = "text-answer-input";
+  input.placeholder = "ここに答えを入力";
+  input.autocomplete = "off";
+
+  const submitBtn = document.createElement("button");
+  submitBtn.type = "button";
+  submitBtn.className = "btn btn--primary btn--block btn-submit-answer";
+  submitBtn.textContent = "答え合わせ";
+
+  const alreadyAnswered = !!(savedRecord && savedRecord.answered);
+
+  if (alreadyAnswered) {
+    input.value = savedRecord.userAnswer;
+    input.disabled = true;
+    input.classList.add(savedRecord.correct ? "is-correct" : "is-incorrect");
+    el.answerArea.appendChild(input);
+    // 回答済みなので答え合わせボタンは不要
+    return;
+  }
+
+  function submit() {
+    const value = input.value;
+    const isCorrect = normalizeExactAnswer(value) === normalizeExactAnswer(question.answer);
+    input.disabled = true;
+    submitBtn.disabled = true;
+    input.classList.add(isCorrect ? "is-correct" : "is-incorrect");
+    onSubmit(isCorrect, value);
+  }
+
+  submitBtn.addEventListener("click", submit);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") submit();
+  });
+
+  el.answerArea.appendChild(input);
+  el.answerArea.appendChild(submitBtn);
+}
+
+/* ---------------- 4-3. word_order（並べ替え） ---------------- */
+function renderWordOrder(question, savedRecord, onSubmit) {
+  el.answerArea.innerHTML = "";
+
+  const alreadyAnswered = !!(savedRecord && savedRecord.answered);
+
+  if (alreadyAnswered) {
+    // 回答済み：自分が組み立てた文をそのまま（操作不可で）表示するだけにする
+    const built = document.createElement("div");
+    built.className = "word-order-built";
+    normalizeExactAnswer(savedRecord.userAnswer)
+      .split(/\s+/)
+      .filter(Boolean)
+      .forEach((word) => {
+        const chip = document.createElement("span");
+        chip.className = "word-chip word-chip--built";
+        chip.textContent = word;
+        built.appendChild(chip);
+      });
+    el.answerArea.appendChild(built);
+    return;
+  }
+
+  // 単語データが無ければ ANSWER を単語分割してフォールバックとして使う
+  const sourceWords =
+    question.choices.length > 0
+      ? question.choices
+      : normalizeExactAnswer(question.answer).split(/\s+/).filter(Boolean);
+
+  // 表示用にシャッフルしつつ、同じ単語が複数あっても区別できるよう ID を振る
+  const bank = shuffleArray(
+    sourceWords.map((word, i) => ({ uid: `w${i}_${Math.random().toString(36).slice(2)}`, text: word }))
+  );
+
+  const builtArea = document.createElement("div");
+  builtArea.className = "word-order-built";
+
+  const bankArea = document.createElement("div");
+  bankArea.className = "word-order-bank";
+
+  const resetBtn = document.createElement("button");
+  resetBtn.type = "button";
+  resetBtn.className = "btn btn--ghost";
+  resetBtn.textContent = "リセット";
+
+  const submitBtn = document.createElement("button");
+  submitBtn.type = "button";
+  submitBtn.className = "btn btn--primary";
+  submitBtn.textContent = "答え合わせ";
+  submitBtn.disabled = true;
+
+  const actions = document.createElement("div");
+  actions.className = "word-order-actions";
+  actions.appendChild(resetBtn);
+  actions.appendChild(submitBtn);
+
+  let builtOrder = []; // クリックした順に uid を積んでいく
+
+  // 組み立てエリアを現在の builtOrder に合わせて再描画する
+  function renderBuilt() {
+    builtArea.innerHTML = "";
+    builtOrder.forEach((uid) => {
+      const word = bank.find((w) => w.uid === uid);
+      const chip = document.createElement("span");
+      chip.className = "word-chip word-chip--built";
+      chip.textContent = word.text;
+      builtArea.appendChild(chip);
+    });
+    submitBtn.disabled = builtOrder.length !== bank.length;
+  }
+
+  // 単語バンク（選択元）のボタンを描画する
+  function renderBank() {
+    bankArea.innerHTML = "";
+    bank.forEach((word) => {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "word-chip";
+      chip.textContent = word.text;
+
+      const isUsed = builtOrder.includes(word.uid);
+      chip.disabled = isUsed;
+      if (isUsed) chip.classList.add("is-used");
+
+      chip.addEventListener("click", () => {
+        builtOrder.push(word.uid);
+        renderBank();
+        renderBuilt();
+      });
+
+      bankArea.appendChild(chip);
+    });
+  }
+
+  resetBtn.addEventListener("click", () => {
+    builtOrder = [];
+    renderBank();
+    renderBuilt();
+  });
+
+  submitBtn.addEventListener("click", () => {
+    const sentence = builtOrder
+      .map((uid) => bank.find((w) => w.uid === uid).text)
+      .join(" ");
+    const isCorrect = normalizeExactAnswer(sentence) === normalizeExactAnswer(question.answer);
+
+    // 操作不可にする
+    Array.from(bankArea.children).forEach((c) => (c.disabled = true));
+    resetBtn.disabled = true;
+    submitBtn.disabled = true;
+
+    onSubmit(isCorrect, sentence);
+  });
+
+  renderBank();
+  renderBuilt();
+
+  el.answerArea.appendChild(builtArea);
+  el.answerArea.appendChild(bankArea);
+  el.answerArea.appendChild(actions);
+}
+
+/* ---------------- 4-4. error_correction（間違い探し） ---------------- */
+function renderErrorCorrection(question, savedRecord, onSubmit) {
+  el.answerArea.innerHTML = "";
+
+  // 間違った文を提示する（QUESTION 自体が誤文）
+  const sentenceBox = document.createElement("div");
+  sentenceBox.className = "error-sentence";
+  sentenceBox.textContent = question.question;
+  el.answerArea.appendChild(sentenceBox);
+
+  const input = document.createElement("input");
+  input.type = "text";
+  input.className = "text-answer-input";
+  input.placeholder = "正しい文を入力";
+  input.autocomplete = "off";
+
+  const submitBtn = document.createElement("button");
+  submitBtn.type = "button";
+  submitBtn.className = "btn btn--primary btn--block btn-submit-answer";
+  submitBtn.textContent = "答え合わせ";
+
+  const alreadyAnswered = !!(savedRecord && savedRecord.answered);
+
+  if (alreadyAnswered) {
+    input.value = savedRecord.userAnswer;
+    input.disabled = true;
+    input.classList.add(savedRecord.correct ? "is-correct" : "is-incorrect");
+    el.answerArea.appendChild(input);
+    return;
+  }
+
+  function submit() {
+    const value = input.value;
+    const isCorrect = normalizeExactAnswer(value) === normalizeExactAnswer(question.answer);
+    input.disabled = true;
+    submitBtn.disabled = true;
+    input.classList.add(isCorrect ? "is-correct" : "is-incorrect");
+    onSubmit(isCorrect, value);
+  }
+
+  submitBtn.addEventListener("click", submit);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") submit();
+  });
+
+  el.answerArea.appendChild(input);
+  el.answerArea.appendChild(submitBtn);
+}
+
+/* ---------------- 問題形式レジストリ ----------------
+   新しい形式を追加するときは、ここに1行足すだけでよい。 */
+const QUESTION_HANDLERS = {
+  multiple_choice: { render: renderMultipleChoice, label: "4択" },
+  fill_blank: { render: renderFillBlank, label: "穴埋め" },
+  word_order: { render: renderWordOrder, label: "並べ替え" },
+  error_correction: { render: renderErrorCorrection, label: "間違い探し" },
+};
+
+// 問題形式ごとの「正解の表示テキスト」を求める（フィードバック欄用）
+function getCorrectAnswerDisplay(question) {
+  if (question.type === "multiple_choice") {
+    const idx = resolveCorrectChoiceIndex(question);
+    return idx >= 0 ? question.choices[idx] : question.answer;
+  }
+  return question.answer;
+}
+
+
+/* ================================================================
+   5. クイズの進行管理（状態・採点・画面遷移）
+================================================================ */
+
+// アプリ全体の状態
+const state = {
+  questions: [],   // パース済みの全問題（元の順番）
+  order: [],       // 出題順（questions のインデックスの並び）
+  pos: 0,          // order の中での現在位置
+  orderMode: "sequential", // "sequential" | "random"
+  records: {},     // { questionIndex: { answered, correct, userAnswer } }
+};
+
+/**
+ * 出題順の配列を作る。
+ * 同じ長文（PASSAGE_ID）の設問は1つのグループとして続けて出題する。
+ * ランダムのときは「グループの順番」だけをシャッフルし、
+ * 大問の中の設問は元の順番のままにする。長文のない問題は1問で1グループ。
+ */
+function buildOrder(questionList, mode) {
+  const groups = [];
+  const groupByPassage = {};
+
+  questionList.forEach((q, index) => {
+    if (q.passageId) {
+      if (!groupByPassage[q.passageId]) {
+        groupByPassage[q.passageId] = [];
+        groups.push(groupByPassage[q.passageId]);
       }
-    }
-  }
-
-  function collectPickups() {
-    pickups = pickups.filter((p) => {
-      if (dist(p.x, p.y, player.x, player.y) > PICKUP_RANGE) return true;
-      if (p.kind === "heart") {
-        player.hearts = HEARTS_MAX;
-        addFloatText("FULL!", player.x, player.y - 14, "#ff4d6d");
-        spawnParticles(player.x, player.y, 10, "#ff4d6d", 1.6);
-      } else {
-        const owned = tools.find((t) => t.type === p.type);
-        if (owned) {
-          owned.level += 1; // すでに持っている：ためる速さが少し上がる
-          addFloatText("UP!", player.x, player.y - 14, TOOLS[p.type].color);
-        } else {
-          tools.push({ type: p.type, gauge: 0, level: 0 }); // 初めて取った：新しいゲージが増える
-          addFloatText("NEW!", player.x, player.y - 14, TOOLS[p.type].color);
-        }
-        spawnParticles(player.x, player.y, 10, TOOLS[p.type].color, 1.6);
-      }
-      return false;
-    });
-  }
-
-  /* ---------- プレイヤー ---------- */
-
-  function updatePlayer() {
-    const v = moveVector();
-    const len = Math.hypot(v.x, v.y);
-    player.moving = len > 0.01;
-    if (player.moving) {
-      player.x += v.x * PLAYER_SPEED;
-      player.y += v.y * PLAYER_SPEED;
-      player.face = Math.atan2(v.y, v.x); // 動いた向きを向く
-    }
-    // 画面の外には出られない
-    player.x = clamp(player.x, 5, W - 5);
-    player.y = clamp(player.y, 7, H - 7);
-    if (player.iframes > 0) player.iframes -= 1;
-
-    // 道具のゲージがたまっていく
-    tools.forEach((t) => {
-      t.gauge = Math.min(1, t.gauge + (1 / TOOLS[t.type].baseFrames) * Math.pow(UPGRADE_RATE, t.level));
-    });
-
-    if (attackQueued) {
-      attackQueued = false;
-      doAttack();
-    }
-  }
-
-  function gameOver() {
-    state = "over";
-    overAt = performance.now();
-    const sec = seconds();
-    newBest = sec > best;
-    if (newBest) {
-      best = sec;
-      saveBest(best);
-    }
-    resetInput();
-  }
-
-  function updatePlaying() {
-    playFrames += 1;
-    updatePlayer();
-    updateProjectiles();
-    updateEffects();
-    updateZombies();
-    if (state !== "playing") return; // 今のフレームでゲームオーバーになったら、ここまで
-    updateUncles();
-    collectPickups();
-  }
-
-  function update() {
-    frameCount += 1;
-
-    particles.forEach((p) => {
-      p.x += p.vx;
-      p.y += p.vy;
-      p.life -= 1;
-    });
-    particles = particles.filter((p) => p.life > 0);
-    floatTexts.forEach((t) => {
-      t.y -= 0.3;
-      t.life -= 1;
-    });
-    floatTexts = floatTexts.filter((t) => t.life > 0);
-
-    if (state === "countdown") {
-      countdownFrames -= 1;
-      if (countdownFrames <= 0) {
-        state = "playing";
-        goFlash = 40;
-      }
-    } else if (state === "playing") {
-      if (goFlash > 0) goFlash -= 1;
-      updatePlaying();
-    } else if (state === "over") {
-      updateEffects();
-    }
-  }
-
-  /* ==============================================================
-     6. 描画（draw）
-  ============================================================== */
-
-  function facingDir() {
-    const c = Math.cos(player.face);
-    const s = Math.sin(player.face);
-    if (Math.abs(c) >= Math.abs(s)) return c >= 0 ? "right" : "left";
-    return s >= 0 ? "down" : "up";
-  }
-
-  function drawSpriteCentered(spr, x, y) {
-    ctx.drawImage(spr, Math.round(x - spr.width / 2), Math.round(y - spr.height / 2));
-  }
-
-  // 魔法陣：回りながら、ふくらんで、消えていく
-  function drawCircle(c) {
-    const t = c.frames / SUMMON_FRAMES;
-    const grow = Math.min(1, c.frames / 30);
-    const fade = c.frames > SUMMON_FRAMES ? 1 - (c.frames - SUMMON_FRAMES) / 24 : 1;
-    if (fade <= 0) return;
-    const rx = 17 * grow;
-    const ry = 10 * grow;
-    ctx.globalAlpha = 0.9 * fade;
-    for (let i = 0; i < 28; i++) {
-      const a = (i / 28) * Math.PI * 2 + frameCount * 0.04;
-      px(c.x + Math.cos(a) * rx, c.y + Math.sin(a) * ry, 1, 1, i % 2 ? "#b58cff" : "#5df2ff");
-    }
-    for (let i = 0; i < 6; i++) {
-      const a = (i / 6) * Math.PI * 2 - frameCount * 0.07;
-      px(c.x + Math.cos(a) * rx * 0.55, c.y + Math.sin(a) * ry * 0.55, 2, 1, "#ffffff");
-    }
-    // 光の柱（現れる直前に強くなる）
-    const h = Math.floor(22 * t * grow);
-    ctx.globalAlpha = 0.35 * fade;
-    px(c.x - 3, c.y - h, 7, h, "#b58cff");
-    ctx.globalAlpha = 1;
-  }
-
-  function drawPickup(p) {
-    const bob = Math.sin(frameCount / 12 + p.phase) * 2;
-    const spr = p.kind === "heart" ? sprites.heart : sprites[p.type];
-    // 影
-    px(p.x - 3, p.y + 5, 7, 1, "rgba(0,0,0,0.35)");
-    drawSpriteCentered(spr, p.x, p.y + bob);
-  }
-
-  function drawZombie(z) {
-    const frame = Math.floor((frameCount + z.phase) / 10) % 2;
-    const spr = getZombieSprite(frame, z.flash > 0);
-    px(z.x - 4, z.y + 5, 9, 1, "rgba(0,0,0,0.35)");
-    drawSpriteCentered(spr, z.x, z.y);
-  }
-
-  function drawUncle(u) {
-    const spr = getUncleSprite(u.type);
-    const pop = Math.min(1, (frameCount - u.born) / 10); // 現れたとき、下からぽんと出る
-    const top = Math.round(u.y - spr.height / 2 + (1 - pop) * 8);
-    px(u.x - 5, u.y + 7, 11, 1, "rgba(0,0,0,0.35)");
-    ctx.drawImage(spr, Math.round(u.x - spr.width / 2), top);
-
-    // 頭の上のゲージ：次の道具ができるまで。たまりきると道具が1つ作られて、また空に戻る
-    const ratio = clamp(1 - u.itemTimer / ITEM_INTERVAL, 0, 1);
-    const gx = Math.round(u.x) - 7;
-    const gy = top - 5;
-    px(gx, gy, 14, 3, "#05071a");
-    const nearlyFull = ratio > 0.92;
-    const fillColor = nearlyFull && Math.floor(frameCount / 4) % 2 ? "#ffffff" : UNCLE_ROBES[u.type][0];
-    px(gx + 1, gy + 1, Math.round(12 * ratio), 1, fillColor);
-  }
-
-  function drawPlayer() {
-    if (player.iframes > 0 && Math.floor(frameCount / 3) % 2 === 0) return; // ダメージ後の点滅
-    const frame = player.moving ? Math.floor(frameCount / 7) % 2 : 0;
-    const spr = getPlayerSprite(facingDir(), frame);
-    px(player.x - 4, player.y + 6, 9, 1, "rgba(0,0,0,0.35)");
-    drawSpriteCentered(spr, player.x, player.y);
-  }
-
-  function drawProjectile(p) {
-    if (p.kind === "arrow") {
-      const dx = Math.cos(p.angle);
-      const dy = Math.sin(p.angle);
-      for (let i = 0; i < 9; i++) px(p.x - dx * i, p.y - dy * i, 1, 1, i < 2 ? "#ffffff" : "#d8e2ff");
-      px(p.x + dx, p.y + dy, 2, 2, "#ffffff");
-    } else if (p.kind === "fire") {
-      drawSpriteCentered(sprites.fireball, p.x, p.y);
-    }
-  }
-
-  function drawEffect(ef) {
-    const t = 1 - ef.life / ef.max; // 0 → 1
-    if (ef.type === "punch") {
-      const dx = Math.cos(ef.angle);
-      const dy = Math.sin(ef.angle);
-      drawSpriteCentered(sprites.fist, ef.x, ef.y);
-      for (let i = 1; i <= 3; i++) px(ef.x - dx * (8 + i * 2), ef.y - dy * (8 + i * 2), 1, 1, "#ffffff");
-    } else if (ef.type === "spin") {
-      // 回し斬り：プレイヤーのまわりを、白い弧がぐるっと一周する
-      const head = ef.start + t * Math.PI * 2;
-      for (let i = 0; i < 16; i++) {
-        const a = head - i * 0.11;
-        const r = SWORD_RADIUS - 3;
-        const color = i < 4 ? "#ffffff" : "#9fc2ff";
-        px(player.x + Math.cos(a) * r, player.y + Math.sin(a) * r, 2, 2, color);
-        if (i < 10) px(player.x + Math.cos(a) * (r - 4), player.y + Math.sin(a) * (r - 4), 1, 1, "#5d8bff");
-      }
-    } else if (ef.type === "boom") {
-      const r = lerp(3, FIRE_BLAST_RADIUS, t);
-      if (t < 0.4) RetroKit.fillCircle(ctx, ef.x, ef.y, Math.round(r * 0.7), "#ffd93d");
-      RetroKit.ringCircle(ctx, ef.x, ef.y, r, "#ff9f1c");
-      RetroKit.ringCircle(ctx, ef.x, ef.y, r * 0.7, "#ff4d6d");
-    }
-  }
-
-  /* ---------- HUD：ハート・時間・道具ゲージ だけ ---------- */
-  function drawHud() {
-    for (let i = 0; i < HEARTS_MAX; i++) {
-      ctx.drawImage(i < player.hearts ? sprites.heart : sprites.heartEmpty, 4 + i * 11, 4);
-    }
-
-    // 時間（生き残った秒数）。背後に何が来ても読めるよう、薄い下地を敷く
-    const timeText = formatTime(seconds());
-    const tw = RetroKit.textWidth(timeText, 1);
-    ctx.fillStyle = "rgba(5,7,26,0.55)";
-    ctx.fillRect(W - 4 - tw - 2, 3, tw + 4, 10);
-    drawTextShadow(timeText, W - 4, 5, "#ffffff", 1, "right");
-
-    // 道具ゲージ：アイコンの下に、たまり具合のバー。たまりきったら点滅して知らせる
-    tools.forEach((t, i) => {
-      const x = 4 + i * 20;
-      const ready = t.gauge >= 1;
-      const bob = ready && Math.floor(frameCount / 8) % 2 ? -1 : 0;
-      ctx.drawImage(sprites[t.type], x, 17 + bob);
-      px(x, 28, 16, 3, "#05071a");
-      px(x + 1, 29, Math.round(14 * t.gauge), 1, ready ? (Math.floor(frameCount / 5) % 2 ? "#ffffff" : "#ffd93d") : TOOLS[t.type].color);
-      if (t.level > 0) {
-        // 強化した回数ぶん、小さな点を並べる
-        for (let k = 0; k < Math.min(t.level, 6); k++) px(x + k * 3, 32, 2, 1, "#ffd93d");
-      }
-    });
-  }
-
-  /* ---------- スマホ用：スティックと攻撃ボタン ---------- */
-  function drawControls() {
-    const baseX = 38;
-    const baseY = H - 42;
-    ctx.globalAlpha = 0.5;
-    RetroKit.fillCircle(ctx, baseX, baseY, 21, "#05071a");
-    RetroKit.ringCircle(ctx, baseX, baseY, 21, "#ffffff", 70);
-    ctx.globalAlpha = 0.85;
-    RetroKit.fillCircle(ctx, baseX + stick.x * 10, baseY + stick.y * 10, 8, stick.id !== null ? "#ffffff" : "#9fb0ff");
-
-    const bx = W - 38;
-    const by = H - 42;
-    const pressed = attackPointerId !== null;
-    const anyReady = tools.some((t) => t.gauge >= 1);
-    ctx.globalAlpha = 0.5;
-    RetroKit.fillCircle(ctx, bx, by, 21, pressed ? "#ff4d6d" : "#05071a");
-    ctx.globalAlpha = anyReady && Math.floor(frameCount / 8) % 2 ? 1 : 0.7;
-    RetroKit.ringCircle(ctx, bx, by, 21, anyReady ? "#ffd93d" : "#ffffff", 70);
-    ctx.globalAlpha = 0.95;
-    ctx.drawImage(sprites.fist, bx - 9, by - 9, 18, 18); // こぶしのマーク（2倍に拡大）
-    ctx.globalAlpha = 1;
-  }
-
-  function drawFloatTexts() {
-    floatTexts.forEach((t) => drawTextShadow(t.text, t.x, t.y, t.color, 1, "center"));
-  }
-
-  function drawParticles() {
-    particles.forEach((p) => px(p.x, p.y, 2, 2, p.color));
-  }
-
-  function drawWorld() {
-    ctx.drawImage(bgCanvas, 0, 0);
-    circles.forEach(drawCircle);
-    pickups.forEach(drawPickup);
-
-    // 奥にいるものから順に描く（下にいるほど手前に見える）
-    const list = [];
-    zombies.forEach((z) => list.push({ y: z.y, draw: () => drawZombie(z) }));
-    uncles.forEach((u) => list.push({ y: u.y, draw: () => drawUncle(u) }));
-    list.push({ y: player.y, draw: drawPlayer });
-    list.sort((a, b) => a.y - b.y).forEach((item) => item.draw());
-
-    projectiles.forEach(drawProjectile);
-    effects.forEach(drawEffect);
-    drawParticles();
-    drawFloatTexts();
-  }
-
-  function drawCountdown() {
-    const n = Math.ceil(countdownFrames / 60);
-    RetroKit.drawText(ctx, String(n), W / 2 + 3, 123, "#05071a", 8, "center");
-    RetroKit.drawText(ctx, String(n), W / 2, 120, "#ffffff", 8, "center");
-  }
-
-  function drawOver() {
-    ctx.fillStyle = "rgba(5,7,26,0.7)";
-    ctx.fillRect(0, 0, W, H);
-    drawTextShadow("GAME", W / 2, 80, "#ff4d6d", 4, "center");
-    drawTextShadow("OVER", W / 2, 114, "#ff4d6d", 4, "center");
-    drawTextShadow(formatTime(seconds()), W / 2, 168, "#ffffff", 3, "center");
-    if (newBest) {
-      if (Math.floor(frameCount / 10) % 2 === 0) drawTextShadow("NEW BEST!", W / 2, 204, "#ffd93d", 2, "center");
+      groupByPassage[q.passageId].push(index);
     } else {
-      drawTextShadow("BEST " + formatTime(best), W / 2, 204, "#8aa0ff", 1, "center");
+      groups.push([index]);
     }
-    if (performance.now() - overAt > 600 && Math.floor(frameCount / 30) % 2 === 0) {
-      drawTextShadow("TAP TO HOME", W / 2, 258, "#ffffff", 1, "center");
-    }
-  }
+  });
 
-  function draw() {
-    ctx.imageSmoothingEnabled = false;
-    drawWorld();
-    drawHud();
-    if (touchMode && state !== "over") drawControls();
-    if (state === "countdown") drawCountdown();
-    if (state === "playing" && goFlash > 0) drawTextShadow("GO!", W / 2, 110, "#c6ff3d", 6, "center");
-    if (state === "over") drawOver();
-  }
+  const orderedGroups = mode === "random" ? shuffleArray(groups) : groups;
+  return orderedGroups.flat();
+}
 
-  /* ==============================================================
-     7. 開く・閉じる・公開API
-  ============================================================== */
+/**
+ * 長文付きの問題について、表示用の位置情報を返す。
+ * 例: { passageNo: 2, position: 3, size: 4 } → 大問2・設問3/4
+ */
+function getReadingInfo(qIndex) {
+  const question = state.questions[qIndex];
+  if (!question.passage) return null;
 
-  function startCountdown() {
-    resetWorld();
-    resetInput();
-    state = "countdown";
-    countdownFrames = 180; // 3秒
-  }
+  const passageIds = [];
+  const members = [];
+  state.order.forEach((i) => {
+    const pid = state.questions[i].passageId;
+    if (!pid) return;
+    if (!passageIds.includes(pid)) passageIds.push(pid);
+    if (pid === question.passageId) members.push(i);
+  });
 
-  function open(targetCanvas, opts) {
-    close(); // 二重起動の防止
-    canvas = targetCanvas;
-    options = opts || {};
-    canvas.width = W; // ドット絵なので、実ピクセル数はそのまま。拡大は CSS が行う
-    canvas.height = H;
-    ctx = canvas.getContext("2d");
-    ctx.imageSmoothingEnabled = false;
-    buildSprites();
-    buildBackground();
-
-    best = loadBest();
-    newBest = false;
-    frameCount = 0;
-    // スマホなど、指で操作する端末では最初から画面にスティックとボタンを出す
-    touchMode = !!(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
-    startCountdown(); // 開いたらすぐ、3秒カウントダウン
-
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("keyup", onKeyUp);
-    window.addEventListener("blur", onBlur);
-    canvas.addEventListener("pointerdown", onPointerDown);
-    canvas.addEventListener("pointermove", onPointerMove);
-    canvas.addEventListener("pointerup", onPointerUp);
-    canvas.addEventListener("pointercancel", onPointerUp);
-    canvas.addEventListener("contextmenu", onContextMenu);
-
-    isOpen = true;
-    loop.start();
-    canvas.focus({ preventScroll: true });
-  }
-
-  function close() {
-    if (!isOpen) return;
-    isOpen = false;
-    loop.stop();
-    window.removeEventListener("keydown", onKeyDown);
-    window.removeEventListener("keyup", onKeyUp);
-    window.removeEventListener("blur", onBlur);
-    if (canvas) {
-      canvas.removeEventListener("pointerdown", onPointerDown);
-      canvas.removeEventListener("pointermove", onPointerMove);
-      canvas.removeEventListener("pointerup", onPointerUp);
-      canvas.removeEventListener("pointercancel", onPointerUp);
-      canvas.removeEventListener("contextmenu", onContextMenu);
-    }
-    resetInput();
-  }
-
-  loop = RetroKit.createLoop(update, draw);
-
-  // ホーム画面を歩くゾンビが使う、ゾンビのドット絵（frame: 0 or 1）
-  function zombieSprite(frame) {
-    return getZombieSprite(frame, false);
-  }
-
-  /* ---------- テスト・デバッグ用（ゲームの動作には影響しない）---------- */
-  function getState() {
-    return {
-      state,
-      seconds: seconds(),
-      best,
-      touchMode,
-      hearts: player.hearts,
-      iframes: player.iframes,
-      player: { x: player.x, y: player.y, face: player.face },
-      stick: { x: stick.x, y: stick.y, id: stick.id },
-      tools: tools.map((t) => ({ type: t.type, gauge: t.gauge, level: t.level })),
-      zombies: zombies.map((z) => ({ x: z.x, y: z.y, hp: z.hp })),
-      uncles: uncles.map((u) => ({ type: u.type, x: u.x, y: u.y, itemTimer: u.itemTimer })),
-      circles: circles.map((c) => ({ type: c.type, x: c.x, y: c.y, frames: c.frames })),
-      pickups: pickups.map((p) => ({ kind: p.kind, type: p.type, x: p.x, y: p.y })),
-      projectiles: projectiles.map((p) => ({ kind: p.kind, x: p.x, y: p.y })),
-      spawnIntervalNow: spawnInterval(seconds()),
-      constants: { W, H, SWORD_RADIUS, FIST_REACH, FIST_RADIUS, ZOMBIE_HP, UPGRADE_RATE, ITEM_INTERVAL },
-    };
-  }
-  const debug = {
-    addZombie(x, y) {
-      zombies.push({ x, y, hp: ZOMBIE_HP, speed: 0, flash: 0, dead: false, phase: 0 });
-    },
-    setPlayer(x, y, face) {
-      player.x = x;
-      player.y = y;
-      if (face !== undefined) player.face = face;
-    },
-    fillGauges() {
-      tools.forEach((t) => (t.gauge = 1));
-    },
-    giveTool(type) {
-      if (!tools.some((t) => t.type === type)) tools.push({ type, gauge: 0, level: 0 });
-    },
-    summonUncle(type, x, y) {
-      uncles.push({ type, x, y, itemTimer: 1, dead: false, born: frameCount - 20 });
-    },
-    addPickup(kind, type, x, y) {
-      pickups.push({ kind, type, x, y, phase: 0 });
-    },
-    setTime(sec) {
-      playFrames = sec * 60;
-    },
-    stopSpawning() {
-      spawnTimer = 1e9;
-    },
-    freezeZombies() {
-      zombies.forEach((z) => (z.speed = 0));
-    },
-    attack() {
-      attackQueued = true;
-    },
-    setUncleTimer(type, frames) {
-      uncleTimers[type] = frames;
-    },
-    setHearts(n) {
-      player.hearts = n;
-    },
+  return {
+    passageNo: passageIds.indexOf(question.passageId) + 1,
+    position: members.indexOf(qIndex) + 1,
+    size: members.length,
   };
+}
 
-  return { open, close, zombieSprite, getState, debug };
-})();
+// クイズを開始する
+function startQuiz(questions, orderMode) {
+  state.questions = questions;
+  state.orderMode = orderMode;
+  state.order = buildOrder(questions, orderMode);
+  state.pos = 0;
+  state.records = {};
+
+  // 前回のクイズの表示状態を持ち越さない（本文パネル・隠す状態）
+  displayedPassage = null;
+  isPassageCollapsed = false;
+  isQuestionCollapsed = false;
+
+  showScreen("quiz");
+  renderCurrentQuestion();
+}
+
+// 現在の問題を画面に描画する
+function renderCurrentQuestion() {
+  const qIndex = state.order[state.pos];
+  const question = state.questions[qIndex];
+  const savedRecord = state.records[qIndex] || null;
+  const handler = QUESTION_HANDLERS[question.type];
+
+  const readingInfo = getReadingInfo(qIndex);
+
+  el.questionLevel.textContent = question.level;
+  el.questionType.textContent = readingInfo
+    ? `長文読解 大問${readingInfo.passageNo}・設問${readingInfo.position}/${readingInfo.size}`
+    : handler
+    ? handler.label
+    : question.type;
+  el.questionText.textContent = question.question;
+
+  // 長文付きなら大きなレイアウトにして本文パネルを表示する
+  setLayout(readingInfo ? "reading" : "quiz");
+  renderPassagePanel(question, readingInfo);
+  isQuestionCollapsed = false;
+  applyQuestionCollapsedState();
+  window.scrollTo(0, 0);
+
+  if (handler) {
+    handler.render(question, savedRecord, (isCorrect, userAnswerText) =>
+      handleAnswerSubmitted(qIndex, isCorrect, userAnswerText)
+    );
+  } else {
+    el.answerArea.innerHTML = "";
+    el.answerArea.textContent = `未対応の問題形式です: ${question.type}`;
+  }
+
+  if (savedRecord && savedRecord.answered) {
+    showFeedback(question, savedRecord.correct, savedRecord.userAnswer);
+  } else {
+    hideFeedback();
+  }
+
+  updateProgressLabel();
+  updateNavButtons();
+}
+
+/* ---------------- 長文読解：本文パネル ---------------- */
+
+// 今パネルに表示している長文オブジェクト（同じ長文なら再描画しない）。
+// ※ PASSAGE_ID は読み込むデータごとに「1」から始まるので、番号ではなくオブジェクト自体で比べる。
+let displayedPassage = null;
+let isPassageCollapsed = false; // 「本文を隠す」の状態（同じ長文の間は維持、別の長文に変わると表示に戻す）
+let isQuestionCollapsed = false; // 「設問を隠す」の状態（問題が切り替わるたびに表示に戻す）
+
+// 「Anna: Hallo」「Öffnungszeiten: Mo–Fr」のような行頭のラベルを見つける
+const PASSAGE_LABEL_PATTERN = /^([^:：\s][^:：]{0,24}?)\s*[:：]\s+(.+)$/;
+
+function renderPassagePanel(question, readingInfo) {
+  if (!question.passage) {
+    el.passagePanel.classList.add("is-hidden");
+    displayedPassage = null;
+    return;
+  }
+
+  el.passagePanel.classList.remove("is-hidden");
+  const passage = question.passage;
+
+  el.passageTitle.textContent =
+    `大問${readingInfo.passageNo}` + (passage.title ? ` ・ ${passage.title}` : "");
+
+  // 別の長文に切り替わったときだけ本文を作り直す（同じ長文ならスクロール位置を保つ）
+  if (displayedPassage !== passage) {
+    isPassageCollapsed = false;
+    el.passageBody.innerHTML = "";
+    el.passageBody.scrollTop = 0;
+
+    // 空行で段落に分け、各行は1行ずつ表示する（会話文を読みやすくするため）
+    passage.text.split(/\n{2,}/).forEach((paragraphText) => {
+      const paragraph = document.createElement("div");
+      paragraph.className = "passage-para";
+
+      paragraphText.split("\n").forEach((lineText) => {
+        const lineEl = document.createElement("p");
+        lineEl.className = "passage-line";
+
+        const labelMatch = lineText.match(PASSAGE_LABEL_PATTERN);
+        if (labelMatch) {
+          const label = document.createElement("span");
+          label.className = "passage-label";
+          label.textContent = labelMatch[1] + ": ";
+          lineEl.appendChild(label);
+          lineEl.appendChild(document.createTextNode(labelMatch[2]));
+        } else {
+          lineEl.textContent = lineText;
+        }
+        paragraph.appendChild(lineEl);
+      });
+
+      el.passageBody.appendChild(paragraph);
+    });
+
+    displayedPassage = passage;
+  }
+
+  applyPassageCollapsedState();
+}
+
+// 「設問を隠す／表示する」の見た目を反映する
+function applyQuestionCollapsedState() {
+  el.quizMain.classList.toggle("is-collapsed", isQuestionCollapsed);
+  el.btnToggleQuestion.textContent = isQuestionCollapsed ? "設問を表示" : "設問を隠す";
+}
+
+// 「本文を隠す／表示する」の見た目を反映する
+function applyPassageCollapsedState() {
+  el.passagePanel.classList.toggle("is-collapsed", isPassageCollapsed);
+  el.btnTogglePassage.textContent = isPassageCollapsed ? "本文を表示" : "本文を隠す";
+}
+
+// 回答確定時のコールバック（各 render〇〇 関数から呼ばれる）
+function handleAnswerSubmitted(qIndex, isCorrect, userAnswerText) {
+  state.records[qIndex] = {
+    answered: true,
+    correct: isCorrect,
+    userAnswer: userAnswerText,
+  };
+  showFeedback(state.questions[qIndex], isCorrect, userAnswerText);
+  updateNavButtons();
+}
+
+// ○×・正解・解説を表示する
+function showFeedback(question, isCorrect, userAnswerText) {
+  el.feedbackArea.classList.remove("is-hidden");
+
+  el.feedbackResult.textContent = isCorrect ? "○ 正解！" : "× 不正解";
+  el.feedbackResult.className =
+    "feedback-result " + (isCorrect ? "is-correct" : "is-incorrect");
+
+  if (isCorrect) {
+    el.feedbackCorrectAnswer.textContent = "";
+  } else {
+    el.feedbackCorrectAnswer.innerHTML =
+      '<span class="label">正解: </span>' + escapeHtml(getCorrectAnswerDisplay(question));
+  }
+
+  el.feedbackExplanation.textContent = question.explanation || "";
+}
+
+function hideFeedback() {
+  el.feedbackArea.classList.add("is-hidden");
+  el.feedbackResult.textContent = "";
+  el.feedbackCorrectAnswer.textContent = "";
+  el.feedbackExplanation.textContent = "";
+}
+
+// 前へ／次へボタンの有効・無効・ラベルを更新する
+function updateNavButtons() {
+  el.btnPrev.disabled = state.pos === 0;
+
+  const isLast = state.pos === state.order.length - 1;
+  el.btnNext.textContent = isLast ? "結果を見る" : "次の問題 →";
+}
+
+function updateProgressLabel() {
+  el.progressLabel.textContent = `${state.pos + 1} / ${state.order.length}`;
+}
+
+// HTML エスケープ（ユーザーの入力やデータをそのまま innerHTML に出す際の保険）
+function escapeHtml(str) {
+  const div = document.createElement("div");
+  div.textContent = str;
+  return div.innerHTML;
+}
+
+/* ---------------- ナビゲーション ---------------- */
+
+function goNext() {
+  if (state.pos === state.order.length - 1) {
+    finishQuiz();
+    return;
+  }
+  state.pos += 1;
+  renderCurrentQuestion();
+}
+
+function goPrev() {
+  if (state.pos === 0) return;
+  state.pos -= 1;
+  renderCurrentQuestion();
+}
+
+function jumpToOrderPos(orderPos) {
+  state.pos = orderPos;
+  showScreen("quiz");
+  renderCurrentQuestion();
+}
+
+/* ---------------- 問題一覧画面 ---------------- */
+
+function openList() {
+  el.questionList.innerHTML = "";
+
+  state.order.forEach((qIndex, orderPos) => {
+    const question = state.questions[qIndex];
+    const record = state.records[qIndex];
+
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "question-list__item";
+    if (orderPos === state.pos) item.classList.add("is-current");
+
+    const status = document.createElement("span");
+    status.className = "question-list__status";
+    if (record && record.answered) {
+      status.classList.add(record.correct ? "is-correct" : "is-incorrect");
+      status.textContent = record.correct ? "○" : "×";
+    } else {
+      status.textContent = String(orderPos + 1);
+    }
+
+    const readingInfo = getReadingInfo(qIndex);
+    const text = document.createElement("span");
+    text.className = "question-list__text";
+    text.textContent =
+      (readingInfo ? `［大問${readingInfo.passageNo}-${readingInfo.position}］ ` : "") +
+      question.question;
+
+    item.appendChild(status);
+    item.appendChild(text);
+    item.addEventListener("click", () => jumpToOrderPos(orderPos));
+
+    el.questionList.appendChild(item);
+  });
+
+  showScreen("list");
+}
+
+/* ---------------- 結果画面 ---------------- */
+
+function finishQuiz() {
+  const total = state.questions.length;
+  const records = Object.values(state.records);
+  const correctCount = records.filter((r) => r.correct).length;
+  const answeredCount = records.filter((r) => r.answered).length;
+  const rate = total > 0 ? Math.round((correctCount / total) * 100) : 0;
+
+  el.resultCorrectCount.textContent = String(correctCount);
+  el.resultTotalCount.textContent = String(total);
+  el.resultRate.textContent =
+    answeredCount < total
+      ? `正答率 ${rate}%（未回答 ${total - answeredCount}問を含む）`
+      : `正答率 ${rate}%`;
+
+  showScreen("result");
+}
+
+
+/* ================================================================
+   5.5. クリップボード操作（コピー・貼り付け）
+================================================================ */
+
+/**
+ * テキストをクリップボードにコピーする（3段構え）。
+ *   1. 標準の navigator.clipboard.writeText
+ *   2. 旧方式：一時的な textarea を選択して execCommand("copy")
+ *   3. どちらも駄目なら、画面上の依頼文を全選択しておく（あとは Ctrl+C / Cmd+C で確実にコピーできる）
+ * ブラウザの設定・拡張機能・セキュリティポリシーでどれかが塞がれていても動くようにするため。
+ * @param {string} text コピーする文字列
+ * @param {HTMLTextAreaElement} [sourceTextarea] 画面上に表示している同じ内容の入力欄（手動コピー用）
+ * @returns {Promise<boolean>} 自動コピーに成功したら true
+ */
+async function copyTextToClipboard(text, sourceTextarea) {
+  // 1. 標準API
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (e) {
+    // 2 へ続行
+  }
+
+  // 2. 旧方式
+  if (legacyCopyText(text)) return true;
+
+  // 3. 手動コピーのために全選択しておく
+  selectTextareaForManualCopy(sourceTextarea);
+  return false;
+}
+
+// 旧方式のコピー（execCommand）。成功したら true
+function legacyCopyText(text) {
+  const previouslyFocused = document.activeElement;
+  const tempTextarea = document.createElement("textarea");
+  tempTextarea.value = text;
+  tempTextarea.setAttribute("readonly", "");
+  tempTextarea.style.cssText =
+    "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none;";
+  document.body.appendChild(tempTextarea);
+
+  let ok = false;
+  try {
+    tempTextarea.focus({ preventScroll: true });
+    tempTextarea.select();
+    tempTextarea.setSelectionRange(0, text.length);
+    ok = document.execCommand("copy");
+  } catch (e) {
+    ok = false;
+  }
+
+  document.body.removeChild(tempTextarea);
+  if (previouslyFocused && previouslyFocused.focus) {
+    try { previouslyFocused.focus({ preventScroll: true }); } catch (e) { /* 無視 */ }
+  }
+  return ok;
+}
+
+// 画面上の入力欄の中身を全選択する（手動コピー用）
+function selectTextareaForManualCopy(textarea) {
+  if (!textarea) return;
+  try {
+    textarea.focus({ preventScroll: true });
+    textarea.select();
+    textarea.setSelectionRange(0, textarea.value.length);
+  } catch (e) {
+    // 選択できなくても致命的ではない
+  }
+}
+
+/**
+ * クリップボードからテキストを読み取る。
+ * 権限が無い・非対応ブラウザの場合は null を返す（呼び出し側でエラー表示する）。
+ */
+async function readTextFromClipboard() {
+  try {
+    if (navigator.clipboard && navigator.clipboard.readText && window.isSecureContext) {
+      return await navigator.clipboard.readText();
+    }
+  } catch (e) {
+    // 権限が無い等の場合はここに来る
+  }
+  return null;
+}
+
+// ボタンのラベルを一時的に変えて「コピーしました」等のフィードバックを出す
+function flashButtonLabel(button, tempLabel, duration = 1600) {
+  const original = button.dataset.originalLabel || button.textContent;
+  button.dataset.originalLabel = original;
+  button.textContent = tempLabel;
+  window.clearTimeout(button._flashTimer);
+  button._flashTimer = window.setTimeout(() => {
+    button.textContent = original;
+  }, duration);
+}
+
+
+/* ================================================================
+   5.6. 読み込み履歴（localStorage）
+
+   これまで読み込んだ問題データを保存しておき、後でもう一度
+   ワンタップで読み込めるようにする。
+================================================================ */
+
+const HISTORY_STORAGE_KEY = "deutschKarten.history";
+const HISTORY_MAX_ITEMS = 20;
+
+// localStorage から履歴配列を読み込む（壊れている/使えない場合は空配列）
+function loadHistory() {
+  try {
+    const raw = window.localStorage.getItem(HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+// 履歴配列を localStorage に保存する
+function saveHistory(list) {
+  try {
+    window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(list));
+  } catch (e) {
+    // 保存できなくてもアプリの動作自体は継続させる
+  }
+}
+
+/**
+ * 読み込みに成功した問題データを履歴に追加する。
+ * すでに同じ内容がある場合は重複させず、先頭（最新）に移動するだけにする。
+ */
+function addHistoryEntry(rawText, questions) {
+  const trimmed = rawText.trim();
+  if (!trimmed) return;
+
+  let history = loadHistory();
+  history = history.filter((entry) => entry.rawText.trim() !== trimmed);
+
+  history.unshift({
+    id: `h_${Date.now()}_${Math.random().toString(36).slice(2)}`,
+    savedAt: new Date().toISOString(),
+    rawText: rawText,
+    questionCount: questions.length,
+    preview: buildHistoryPreview(questions),
+  });
+
+  if (history.length > HISTORY_MAX_ITEMS) {
+    history = history.slice(0, HISTORY_MAX_ITEMS);
+  }
+
+  saveHistory(history);
+  renderHistoryList();
+}
+
+// 履歴一覧に出す1行プレビュー（長文なら大問のタイトルを使う）
+function buildHistoryPreview(questions) {
+  const first = questions[0];
+  if (!first) return "";
+  if (first.passage) {
+    const passageCount = new Set(questions.map((q) => q.passageId).filter(Boolean)).size;
+    return `【長文${passageCount}本】` + (first.passage.title || first.question);
+  }
+  return first.question;
+}
+
+/* ================================================================
+   長文の問題を、A4印刷用の PDF にする（履歴のボタンから）
+
+   PDF の紙面づくりは pdf.js（PrintPdf）が行う。ここでは、
+   問題データを「大問ごとの、紙に印刷しやすい形」に整理するだけ。
+   長文（PASSAGE）つきの問題だけが対象。
+================================================================ */
+
+// 丸数字の代わりに、PDF 側が描く番号（1〜4）をそのまま渡す
+function buildReadingGroups(questions) {
+  const groups = [];
+  const byPassage = {};
+
+  questions.forEach((q) => {
+    if (!q.passage) return; // 長文のない問題は、PDF には入れない
+
+    let group = byPassage[q.passageId];
+    if (!group) {
+      group = {
+        no: groups.length + 1,
+        title: q.passage.title || "",
+        level: q.passage.level || q.level || "",
+        passageText: q.passage.text,
+        items: [],
+      };
+      byPassage[q.passageId] = group;
+      groups.push(group);
+    }
+
+    const item = {
+      text: q.question,
+      type: q.type,
+      choices: q.choices,
+      answerLabel: "",
+      answerText: "",
+      explanation: q.explanation || "",
+    };
+    if (q.type === "multiple_choice") {
+      const idx = resolveCorrectChoiceIndex(q);
+      item.answerLabel = idx >= 0 ? String(idx + 1) : "";
+      item.answerText = idx >= 0 ? q.choices[idx] : q.answer;
+    } else {
+      item.answerText = q.answer; // 穴埋め・並べ替えなどは、答えの文をそのまま出す
+    }
+    group.items.push(item);
+  });
+
+  return groups;
+}
+
+// PDF のファイル名（例: reading-20261212-1530.pdf）
+function makePdfFileName() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return `reading-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}.pdf`;
+}
+
+// 履歴1件ぶんの長文問題を PDF にして、ダウンロードさせる
+async function downloadReadingPdf(entry, button) {
+  if (typeof PrintPdf === "undefined") {
+    flashButtonLabel(button, "pdf.js無し", 2200);
+    el.inputError.textContent =
+      "PDF機能のファイル（pdf.js）が読み込まれていません。pdf.js を index.html と同じフォルダに置いて、" +
+      "ブラウザを再読み込み（Ctrl+Shift+R）してください。";
+    el.inputError.classList.remove("is-hidden");
+    return;
+  }
+  const original = button.textContent;
+  button.disabled = true;
+  button.textContent = "作成中…";
+  try {
+    const groups = buildReadingGroups(parseQuestionData(entry.rawText).questions);
+    const blob = await PrintPdf.build(groups);
+    PrintPdf.download(blob, makePdfFileName());
+    button.textContent = "完了！";
+  } catch (e) {
+    console.error(e);
+    button.textContent = "失敗";
+  }
+  window.setTimeout(() => {
+    button.textContent = original;
+    button.disabled = false;
+  }, 1800);
+}
+
+function deleteHistoryEntry(id) {
+  const history = loadHistory().filter((entry) => entry.id !== id);
+  saveHistory(history);
+  renderHistoryList();
+}
+
+function clearHistory() {
+  saveHistory([]);
+  renderHistoryList();
+}
+
+// 日時を「8/12 17:30」のような短い表記にする
+function formatHistoryDate(isoString) {
+  const d = new Date(isoString);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString("ja-JP", {
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+// 履歴一覧のUIを再描画する
+function renderHistoryList() {
+  const history = loadHistory();
+
+  el.historyList.innerHTML = "";
+  el.historyEmpty.classList.toggle("is-hidden", history.length > 0);
+  el.btnClearHistory.classList.toggle("is-hidden", history.length === 0);
+
+  history.forEach((entry) => {
+    const item = document.createElement("li");
+    item.className = "history-item";
+
+    const mainBtn = document.createElement("button");
+    mainBtn.type = "button";
+    mainBtn.className = "history-item__main";
+    mainBtn.title = "この問題データを読み込む";
+
+    // この履歴に、長文（PASSAGE）つきの問題が何本入っているか。PDF にできるかの目安にもなる
+    const readingGroups = buildReadingGroups(parseQuestionData(entry.rawText).questions);
+
+    const meta = document.createElement("div");
+    meta.className = "history-item__meta";
+    meta.textContent =
+      `${formatHistoryDate(entry.savedAt)} ・ 全${entry.questionCount}問` +
+      (readingGroups.length > 0 ? ` ・ 長文${readingGroups.length}本` : "");
+
+    const preview = document.createElement("div");
+    preview.className = "history-item__preview";
+    preview.textContent = entry.preview || "(内容なし)";
+
+    mainBtn.appendChild(meta);
+    mainBtn.appendChild(preview);
+    mainBtn.addEventListener("click", () => {
+      el.inputData.value = entry.rawText;
+      attemptLoad(entry.rawText, el.selectOrder.value);
+    });
+
+    const deleteBtn = document.createElement("button");
+    deleteBtn.type = "button";
+    deleteBtn.className = "history-item__delete";
+    deleteBtn.title = "この履歴を削除";
+    deleteBtn.textContent = "✕";
+    deleteBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      deleteHistoryEntry(entry.id);
+    });
+
+    item.appendChild(mainBtn);
+
+    // PDF ボタン（A4に印刷して勉強する用）。どの履歴にも出す。
+    // 長文がない履歴や、PDF機能が読み込めていないときは、うすく表示し、押すと理由を出す。
+    const pdfBtn = document.createElement("button");
+    pdfBtn.type = "button";
+    pdfBtn.className = "history-item__pdf";
+    pdfBtn.textContent = "PDF";
+    if (readingGroups.length === 0) {
+      pdfBtn.classList.add("is-unavailable");
+      pdfBtn.title = "長文の問題が入っていないため、PDFにできません";
+    } else {
+      pdfBtn.title = "長文の問題をPDFでダウンロード（A4印刷用・答えは折り線の下）";
+    }
+    pdfBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (readingGroups.length === 0) {
+        flashButtonLabel(pdfBtn, "長文なし", 1800);
+        return;
+      }
+      downloadReadingPdf(entry, pdfBtn);
+    });
+    item.appendChild(pdfBtn);
+
+    item.appendChild(deleteBtn);
+    el.historyList.appendChild(item);
+  });
+}
+
+/**
+ * テキストをパースしてクイズを開始する共通処理。
+ * 「読み込んでクイズを始める」ボタンと履歴からの再読み込みの両方から使う。
+ * @returns {boolean} 読み込みに成功したら true
+ */
+function attemptLoad(rawText, orderMode) {
+  const { questions, warnings } = parseQuestionData(rawText);
+
+  if (questions.length === 0) {
+    el.inputError.textContent =
+      "問題を読み込めませんでした。データの形式を確認してください。" +
+      (warnings.length ? " " + warnings.join(" ") : "");
+    el.inputError.classList.remove("is-hidden");
+    return false;
+  }
+
+  if (warnings.length > 0) {
+    el.inputError.textContent =
+      `一部の問題を読み込めませんでした（${warnings.length}件）。他の問題でクイズを開始します。`;
+    el.inputError.classList.remove("is-hidden");
+  } else {
+    el.inputError.classList.add("is-hidden");
+  }
+
+  addHistoryEntry(rawText, questions);
+  appendPastThemes(extractThemes(questions)); // 出題済みテーマに追加（かぶり防止）
+  startQuiz(questions, orderMode);
+  return true;
+}
+
+
+/* ================================================================
+   5.7. 長文読解の依頼文ピッカー
+================================================================ */
+
+// <select> に選択肢を流し込む
+function populateSelect(select, options, selectedValue) {
+  select.innerHTML = "";
+  options.forEach((opt) => {
+    const option = document.createElement("option");
+    option.value = String(opt.value);
+    option.textContent = opt.label;
+    select.appendChild(option);
+  });
+  select.value = String(selectedValue);
+}
+
+function loadReadingSettings() {
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(READING_SETTINGS_STORAGE_KEY));
+    return Object.assign({}, READING_DEFAULTS, saved || {});
+  } catch (e) {
+    return Object.assign({}, READING_DEFAULTS);
+  }
+}
+
+function saveReadingSettings(settings) {
+  try {
+    window.localStorage.setItem(READING_SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+  } catch (e) {
+    // 保存できなくても動作には影響しない
+  }
+}
+
+function getReadingSettings() {
+  return {
+    level: el.pickLevel.value,
+    length: el.pickLength.value,
+    questions: Number(el.pickQuestions.value),
+    passages: Number(el.pickPassages.value),
+    pastThemes: el.pastThemes.value,
+  };
+}
+
+/* ---------------- 出題済みテーマ（かぶり防止） ---------------- */
+
+const PAST_THEMES_MAX = 30; // 依頼文が長くなりすぎないよう、新しい方から最大30件
+
+// 読み込んだ問題から、長文ごとのテーマ名を取り出す（THEME → なければ TITLE）
+function extractThemes(questions) {
+  const themes = [];
+  const seen = new Set();
+  questions.forEach((q) => {
+    if (!q.passage || seen.has(q.passageId)) return;
+    seen.add(q.passageId);
+    const name = (q.passage.theme || q.passage.title || "").trim();
+    if (name) themes.push(name);
+  });
+  return themes;
+}
+
+// テーマを「出題済み」欄に追加する（重複は追加しない）
+function appendPastThemes(newThemes) {
+  if (newThemes.length === 0) return;
+  const current = splitThemes(el.pastThemes.value);
+  const known = new Set(current.map((t) => t.toLowerCase()));
+  newThemes.forEach((t) => {
+    if (!known.has(t.toLowerCase())) {
+      current.push(t);
+      known.add(t.toLowerCase());
+    }
+  });
+  el.pastThemes.value = current.slice(-PAST_THEMES_MAX).join("\n");
+  updateReadingPrompt();
+}
+
+// 履歴に残っている全ての長文から、出題済みテーマを作り直す
+function fillPastThemesFromHistory() {
+  const themes = [];
+  loadHistory()
+    .slice()
+    .reverse() // 古い順に並べる
+    .forEach((entry) => {
+      extractThemes(parseQuestionData(entry.rawText).questions).forEach((t) => themes.push(t));
+    });
+  el.pastThemes.value = "";
+  appendPastThemes(themes);
+}
+
+// ピッカーの現在値から依頼文を作り直して表示する
+function updateReadingPrompt() {
+  const settings = getReadingSettings();
+  el.readingPromptTemplate.value = buildReadingPrompt(settings);
+  saveReadingSettings(settings);
+}
+
+function initReadingPromptPickers() {
+  const saved = loadReadingSettings();
+
+  el.pastThemes.value = saved.pastThemes || "";
+  el.pastThemes.addEventListener("input", updateReadingPrompt);
+
+  populateSelect(el.pickLevel, READING_LEVEL_OPTIONS, saved.level);
+  populateSelect(el.pickLength, READING_LENGTH_OPTIONS, saved.length);
+  populateSelect(
+    el.pickQuestions,
+    READING_QUESTION_COUNTS.map((n) => ({ value: n, label: `${n}問` })),
+    saved.questions
+  );
+  populateSelect(
+    el.pickPassages,
+    READING_PASSAGE_COUNTS.map((n) => ({ value: n, label: `${n}題` })),
+    saved.passages
+  );
+
+  [el.pickLevel, el.pickLength, el.pickQuestions, el.pickPassages].forEach((select) =>
+    select.addEventListener("change", updateReadingPrompt)
+  );
+
+  updateReadingPrompt();
+}
+
+
+/* ================================================================
+   6. イベント登録
+================================================================ */
+
+el.btnLoadSample.addEventListener("click", () => {
+  el.inputData.value = SAMPLE_DATA;
+});
+
+el.btnLoad.addEventListener("click", () => {
+  attemptLoad(el.inputData.value, el.selectOrder.value);
+});
+
+// 依頼文の入力欄は、タップしたら全選択（手動コピーもワンステップに）
+[el.promptTemplate, el.readingPromptTemplate].forEach((textarea) => {
+  textarea.addEventListener("focus", () => selectTextareaForManualCopy(textarea));
+});
+
+// ① AIへの依頼文をコピーする
+el.btnCopyPrompt.addEventListener("click", async () => {
+  const ok = await copyTextToClipboard(PROMPT_TEMPLATE, el.promptTemplate);
+  flashButtonLabel(
+    el.btnCopyPrompt,
+    ok ? "コピーしました！" : "自動コピー不可：選択済みなので Ctrl+C を押してください",
+    ok ? 1600 : 5000
+  );
+});
+
+// ① 長文読解の依頼文をコピーする（ピッカーの現在値から生成した文章）
+el.btnCopyReadingPrompt.addEventListener("click", async () => {
+  const ok = await copyTextToClipboard(
+    buildReadingPrompt(getReadingSettings()),
+    el.readingPromptTemplate
+  );
+  flashButtonLabel(
+    el.btnCopyReadingPrompt,
+    ok ? "コピーしました！" : "自動コピー不可：選択済みなので Ctrl+C を押してください",
+    ok ? 1600 : 5000
+  );
+});
+
+// 履歴から出題済みテーマを入れ直す
+el.btnFillThemes.addEventListener("click", () => {
+  fillPastThemesFromHistory();
+  flashButtonLabel(el.btnFillThemes, "入力しました");
+});
+
+// 長文の本文パネルを隠す／表示する
+el.btnTogglePassage.addEventListener("click", () => {
+  isPassageCollapsed = !isPassageCollapsed;
+  applyPassageCollapsedState();
+});
+
+// 設問（問題文・回答欄・解説）を隠す／表示する
+el.btnToggleQuestion.addEventListener("click", () => {
+  isQuestionCollapsed = !isQuestionCollapsed;
+  applyQuestionCollapsedState();
+});
+
+// ② クリップボードから問題データを貼り付ける
+el.btnPasteData.addEventListener("click", async () => {
+  const text = await readTextFromClipboard();
+  if (text === null) {
+    flashButtonLabel(el.btnPasteData, "貼り付けできません（Ctrl+Vで貼り付けてください）");
+    return;
+  }
+  el.inputData.value = text;
+  flashButtonLabel(el.btnPasteData, "貼り付けました！");
+});
+
+// ③ 履歴をすべて削除する
+el.btnClearHistory.addEventListener("click", () => {
+  if (window.confirm("読み込み履歴をすべて削除します。よろしいですか？")) {
+    clearHistory();
+  }
+});
+
+// ミニゲームを開く／閉じる（key は MINI_GAMES のキー："squid" / "zombie"）
+function openGame(key) {
+  const game = MINI_GAMES[key];
+  if (!game || !game.module) return;
+  showScreen("game"); // ホームの生き物は、ここで止まる
+  game.module.open(el.gameCanvas, { onExit: closeGame });
+}
+
+function closeGame() {
+  showScreen("input");
+}
+
+el.btnCloseGame.addEventListener("click", closeGame);
+
+/* ---------------- ゲーム画面の全画面表示 ----------------
+   ゲーム画面（#screen-game）ごと全画面にする。ボタン、または F キーで切り替え。
+   iPhone など全画面表示に対応していない環境では、ボタンを出さない
+   （ゲーム画面はもともと画面いっぱいなので、ほぼ同じ見た目になる）。 */
+function getFullscreenElement() {
+  return document.fullscreenElement || document.webkitFullscreenElement || null;
+}
+
+function canUseFullscreen() {
+  return !!(document.fullscreenEnabled || document.webkitFullscreenEnabled);
+}
+
+function toggleFullscreen() {
+  if (!canUseFullscreen()) return;
+  if (getFullscreenElement()) {
+    exitFullscreenIfNeeded();
+  } else {
+    const target = screens.game;
+    const request = target.requestFullscreen || target.webkitRequestFullscreen;
+    try {
+      const result = request.call(target);
+      if (result && result.catch) result.catch(() => {}); // 許可されなかったときは何もしない
+    } catch (e) {
+      // 何もしない
+    }
+  }
+}
+
+// 全画面になっていたら、元に戻す（ゲーム画面を離れるときにも使う）
+function exitFullscreenIfNeeded() {
+  if (!getFullscreenElement()) return;
+  const exit = document.exitFullscreen || document.webkitExitFullscreen;
+  try {
+    const result = exit.call(document);
+    if (result && result.catch) result.catch(() => {});
+  } catch (e) {
+    // 何もしない
+  }
+}
+
+function updateFullscreenButton() {
+  el.btnFullscreen.textContent = getFullscreenElement() ? "⛶ 全画面を終了" : "⛶ 全画面";
+}
+
+el.btnFullscreen.hidden = !canUseFullscreen();
+el.btnFullscreen.addEventListener("click", toggleFullscreen);
+document.addEventListener("fullscreenchange", updateFullscreenButton);
+document.addEventListener("webkitfullscreenchange", updateFullscreenButton);
+window.addEventListener("keydown", (e) => {
+  if (currentScreenName === "game" && e.code === "KeyF" && !e.repeat) toggleFullscreen();
+});
+
+el.btnPrev.addEventListener("click", goPrev);
+el.btnNext.addEventListener("click", goNext);
+
+el.btnOpenList.addEventListener("click", openList);
+el.btnCloseList.addEventListener("click", () => showScreen("quiz"));
+el.btnFinishEarly.addEventListener("click", finishQuiz);
+
+el.btnRetrySame.addEventListener("click", () => {
+  // 同じ問題データ・同じ出題モードで最初からやり直す
+  startQuiz(state.questions, state.orderMode);
+});
+
+el.btnBackToInput.addEventListener("click", () => {
+  showScreen("input");
+});
+
+
+/* ================================================================
+   6.5. テーマ（ライト / ダークモード）
+
+   <html data-theme="light|dark"> を切り替えるだけ。色は style.css の
+   :root[data-theme="dark"] が上書きする。選択は localStorage に保存し、
+   未設定のときは OS の設定（prefers-color-scheme）に従う。
+   ※ 起動時のちらつきを防ぐため、最初の適用は index.html の <head> 内でも行っている。
+================================================================ */
+
+const THEME_STORAGE_KEY = "deutschKarten.theme";
+
+function getCurrentTheme() {
+  return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+}
+
+// テーマを適用し、ボタンの表示を更新する
+function applyTheme(theme) {
+  document.documentElement.setAttribute("data-theme", theme);
+  // ダークのときは「ライトに戻す」ボタン、ライトのときは「ダークにする」ボタンを表示
+  el.btnToggleTheme.textContent = theme === "dark" ? "☀️ ライト" : "🌙 ダーク";
+}
+
+el.btnToggleTheme.addEventListener("click", () => {
+  const next = getCurrentTheme() === "dark" ? "light" : "dark";
+  applyTheme(next);
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, next);
+  } catch (e) {
+    // 保存できなくても切り替え自体は有効
+  }
+});
+
+
+/* ================================================================
+   7. 初期化
+================================================================ */
+
+// 現在のテーマに合わせてボタン表示を整える
+applyTheme(getCurrentTheme());
+
+// ホーム画面の生き物（イカかゾンビ）を動かす。画面サイズが変わっても、同じ1匹のまま追従する
+syncHomeCreature();
+window.addEventListener("resize", syncHomeCreature);
+
+// ①のボックスに依頼文テンプレートを表示しておく
+el.promptTemplate.value = PROMPT_TEMPLATE;
+
+// 長文読解の依頼文ピッカーを準備する（前回の選択も復元）
+initReadingPromptPickers();
+
+// 保存されている読み込み履歴を最初に表示しておく
+renderHistoryList();
