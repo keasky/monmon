@@ -1443,3 +1443,10 @@ body[data-layout="game"] .app-main {
     pointer-events: auto;
   }
 }
+
+
+/* PDFにできない履歴（長文なし）のPDFボタン：うすく表示。押すと理由が出る */
+.history-item__pdf.is-unavailable {
+  opacity: 0.45;
+  border-style: dashed;
+}
